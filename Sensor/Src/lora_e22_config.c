@@ -37,6 +37,27 @@ void Lora_E22_ConfigInvalidate(void)
 /** @brief 课堂基础参数校验，非目标寄存器不自动写入；加密密码为只写字段，需人工核对。 */
 static uint8_t Config_Profile(const uint8_t *p)
 { return (p[0]==0U && p[1]==0U && p[2]==0U && p[3]==0x64U && (p[4]&0xE7U)==0U && (p[6]&0xF0U)==0U)?1U:0U; }
+/** @brief 解码有效读回，供界面核对模块实际配置，包括与课堂预设不符的值。 */
+static void Config_DecodeReadback(const uint8_t *registers)
+{
+  static const uint32_t uart_baud[] = {1200U, 2400U, 4800U, 9600U, 19200U, 38400U, 57600U, 115200U};
+  /* E22-400T30D 的空速编码 0、1、2 均为 2.4 kbit/s，串口格式编码 0 和 3 均为 8N1。 */
+  static const uint16_t air_bps[] = {2400U, 2400U, 2400U, 4800U, 9600U, 19200U, 38400U, 62500U};
+  static const uint8_t uart_format[] = {0U, 1U, 2U, 0U};
+  static const uint8_t packet_bytes[] = {240U, 128U, 64U, 32U};
+  static const uint8_t tx_power_dbm[] = {30U, 27U, 24U, 21U};
+  s_state.radio_address = (uint16_t)(((uint16_t)registers[0] << 8) | registers[1]);
+  s_state.net_id = registers[2];
+  s_state.uart_baud = uart_baud[registers[3] >> 5];
+  s_state.uart_format = uart_format[(registers[3] >> 3) & 0x03U];
+  s_state.air_bps = air_bps[registers[3] & 0x07U];
+  s_state.packet_bytes = packet_bytes[registers[4] >> 6];
+  s_state.tx_power_dbm = tx_power_dbm[registers[4] & 0x03U];
+  s_state.channel = registers[5];
+  s_state.center_khz = 410125UL + 1000UL * s_state.channel;
+  s_state.fixed_transmission = (registers[6] >> 6) & 0x01U;
+  s_state.channel_known = 1U;
+}
 /** @brief 更换阶段并启动有界等待。 */
 static void Config_Phase(ConfigPhase_t phase,uint32_t now)
 { s_phase=phase; s_step_ms=now; }
@@ -56,7 +77,7 @@ static void Config_Begin(uint8_t write,uint8_t channel,uint32_t now)
   s_started_ms=now; s_uart_error=BSP_LoRa_GetUartErrorCount();
   Config_Phase(CFG_DRAIN,now); Config_Publish();
 }
-/** @brief 硬件重新初始化后读回，保留完成序号但撤销旧信道事实。 */
+/** @brief 硬件重新初始化后读回，保留完成序号但撤销旧参数读回。 */
 void Lora_E22_ConfigInit(uint32_t now_ms)
 { if(s_state.busy) { Lora_E22_ConfigInvalidate(); } s_state.channel_known=0U; Config_Begin(0U,0U,now_ms); }
 /** @brief 校验基础参数后才允许学生写信道；不会重写其他寄存器。 */
@@ -125,7 +146,8 @@ int32_t Lora_E22_ConfigService(uint32_t now)
       if(response<0) { Config_Exit(LORA_CFG_VERIFY,now); }
       else if(response>0) {
         if(s_rx[0]!=0xC1U || s_rx[1]!=0U || s_rx[2]!=7U || s_rx[8]>83U) { Config_Exit(LORA_CFG_VERIFY,now); break; }
-        s_state.channel=s_rx[8]; s_state.channel_known=1U; profile=Config_Profile(s_rx+3U);
+        Config_DecodeReadback(s_rx+3U);
+        profile=Config_Profile(s_rx+3U);
         if(s_phase==CFG_VERIFY_WAIT) {
           s_before[5]=s_target;
           Config_Exit((profile && memcmp(s_before,s_rx+3U,7U)==0)?LORA_CFG_READY:LORA_CFG_VERIFY,now);

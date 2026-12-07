@@ -1,7 +1,7 @@
 /**
  * @file lora_e22_config.h
  * @brief Driver 层 E22 寄存器事务接口；由 CommTask 独占调用。
- * @details 不包含 Framework/HAL；正常发送与配置互斥，只有真实读回才报告信道。
+ * @details 不包含 Framework/HAL；正常发送与配置互斥，参数来自真实读回。
  */
 #ifndef LORA_E22_CONFIG_H
 #define LORA_E22_CONFIG_H
@@ -9,7 +9,7 @@
 /** @brief 配置事务结果；PROFILE 表示需通过厂商工具修正课堂基础参数。 */
 typedef enum { LORA_CFG_UNKNOWN=0, LORA_CFG_BUSY, LORA_CFG_READY, LORA_CFG_PROFILE,
   LORA_CFG_TIMEOUT, LORA_CFG_IO, LORA_CFG_VERIFY } Lora_ConfigResult_t;
-/** @brief 只读 E22 配置事实，不缓存 MCU 推测的信道。 */
+/** @brief E22 配置与事务快照；所有实际参数共用 channel_known 有效标志。 */
 typedef struct {
   uint32_t generation; /**< 完成序号，按事务完成递增。 */
   uint32_t request_id; /**< 当前事务号；启动读和显式写各自递增。 */
@@ -21,8 +21,17 @@ typedef struct {
   uint32_t module_idle; /**< 正常发送后 AUX 空闲计数，不证明对端收到。 */
   uint8_t busy; /**< 1 表示正在配置。 */
   uint8_t ready; /**< 1 表示课堂参数有效且已回到正常模式。 */
-  uint8_t channel_known; /**< 1 表示当前信道经过寄存器读回。 */
+  uint8_t channel_known; /**< 1 表示信道及其余实际参数来自同一次有效读回。 */
   uint8_t channel; /**< 模块实际信道，范围 0..83；未知时不展示数值。 */
+  uint32_t center_khz; /**< 信道中心频率，kHz。 */
+  uint32_t uart_baud; /**< 模块正常模式串口速率，bit/s。 */
+  uint16_t air_bps; /**< 空中速率，bit/s。 */
+  uint16_t radio_address; /**< 模块地址，区别于 MAVLink Node ID。 */
+  uint8_t net_id; /**< 无线网络 ID，0..255。 */
+  uint8_t uart_format; /**< 0 为 8N1，1 为 8O1，2 为 8E1。 */
+  uint8_t packet_bytes; /**< 串口分包长度，字节。 */
+  uint8_t tx_power_dbm; /**< E22-400T30D 发射功率档位，dBm。 */
+  uint8_t fixed_transmission; /**< 1 为定点传输，0 为透明传输。 */
   Lora_ConfigResult_t result; /**< 最近事务结果。 */
 } Lora_ConfigSnapshot_t;
 /** @brief 每次硬件初始化后启动只读校验，不自动改写参数。 */

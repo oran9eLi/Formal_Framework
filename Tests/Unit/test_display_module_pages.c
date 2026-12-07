@@ -461,6 +461,48 @@ static void TestLoraControls(void)
   assert(s_buttons[4].argument == PX4LITE_LAB_RESTORE);
 }
 
+/** @brief 显示不匹配的实际配置；读回失效时移除旧值并显示重试原因。 */
+static void TestLoraConfigReadback(void)
+{
+  Px4Lite_LoRaConfig_t *radio = &s_framework_lab.radio;
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_HIDDEN) == DISPLAY_OK);
+  s_comm_view = UI_COMM_CONFIG;
+  BindPool();
+  Display_LvglLayoutComm();
+
+  memset(radio, 0, sizeof(*radio));
+  radio->channel_known = 1U;
+  radio->channel = 26U;
+  radio->center_khz = 436125U;
+  radio->uart_baud = 19200U;
+  radio->uart_format = 2U;
+  radio->air_bps = 2400U;
+  radio->packet_bytes = 64U;
+  radio->tx_power_dbm = 24U;
+  radio->radio_address = 4660U;
+  radio->net_id = 7U;
+  radio->fixed_transmission = 1U;
+  radio->result = 3U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_page_info, "Profile mismatch");
+  AssertLabelContains(s_row_labels[3], "Actual CH 26 / 436.125 MHz");
+  AssertLabelContains(s_row_labels[4], "UART 19200 8E1 / Air 2.4 kbps");
+  AssertLabelContains(s_row_labels[5], "24 dBm / Packet 64 B");
+  AssertLabelContains(s_row_labels[6], "Addr 4660 / NETID 7 / Fixed");
+
+  radio->channel_known = 0U;
+  radio->busy = 1U;
+  radio->result = 1U;
+  radio->completed_result = 4U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_row_labels[3], "Actual CH N/A");
+  AssertLabelContains(s_row_labels[3], "Busy");
+  AssertLabelContains(s_row_labels[3], "Timeout");
+  AssertLabelContains(s_row_labels[4], "N/A");
+  assert(strcmp(lv_label_get_text(s_row_labels[5]), "") == 0);
+  assert(strcmp(lv_label_get_text(s_row_labels[6]), "") == 0);
+}
+
 /** @brief 底栏跟踪活动告警快照的出现、解除和不可用三种状态。 */
 static void TestCurrentAlarmSummary(void)
 {
@@ -649,6 +691,7 @@ int main(void)
   TestModuleNavigationHighlight();
   TestSelectedLoraPeer();
   TestLoraControls();
+  TestLoraConfigReadback();
   TestCurrentAlarmSummary();
   TestDetailsModule();
   TestClosedModuleShortcuts();

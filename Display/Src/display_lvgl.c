@@ -2329,9 +2329,12 @@ static void Display_LvglLayoutComm(void)
     lv_obj_clear_state(s_motor_pwm_bars[0], LV_STATE_DISABLED);
     lv_obj_clear_flag(s_motor_pwm_bars[0],LV_OBJ_FLAG_HIDDEN);
     (void)UiFormat(s_row_text[2],UI_ROW_TEXT_LEN,"Channel: %u",(unsigned int)s_comm_channels[s_comm_channel_index]);
-    (void)UiButton(s_row_text[2],416,147,350,44,UI_ACTION_CHANNEL,0,0x173749);
-    s_row_labels[3]=UiLabel("",416,205,354,&lv_font_montserrat_14,UI_COLOR_TEXT);
-    (void)UiLabel(s_local_product_id,28,234,740,&lv_font_montserrat_12,UI_COLOR_MUTED);
+    (void)UiButton(s_row_text[2],416,112,350,40,UI_ACTION_CHANNEL,0,0x173749);
+    s_row_labels[3]=UiLabel("",416,160,354,&lv_font_montserrat_14,UI_COLOR_TEXT);
+    s_row_labels[4]=UiLabel("",416,181,354,&lv_font_montserrat_14,UI_COLOR_TEXT);
+    s_row_labels[5]=UiLabel("",416,202,354,&lv_font_montserrat_14,UI_COLOR_TEXT);
+    s_row_labels[6]=UiLabel("",416,223,354,&lv_font_montserrat_14,UI_COLOR_TEXT);
+    (void)UiLabel(s_local_product_id,28,234,374,&lv_font_montserrat_12,UI_COLOR_MUTED);
     (void)UiButton("Save Node",26,263,224,48,UI_ACTION_LAB_COMMAND,PX4LITE_LAB_SAVE_NODE,0x173749);
     (void)UiButton("Apply CH",280,263,224,48,UI_ACTION_LAB_COMMAND,PX4LITE_LAB_APPLY_CHANNEL,0x173749);
     (void)UiButton("Restore",534,263,244,48,UI_ACTION_LAB_COMMAND,PX4LITE_LAB_RESTORE,0x173749);
@@ -2909,6 +2912,37 @@ static void Display_LvglUpdateExperimentModule(Px4Lite_ModuleId_t module)
   }
 }
 
+/** @brief 展示实际无线参数，读回无效时清除各参数行；重试期间保留最近一次失败原因。 */
+static void UiCommRadioReadback(const Px4Lite_LoRaConfig_t *config, const char * const *result_names)
+{
+  static const char * const uart_formats[] = {"8N1", "8O1", "8E1"};
+  uint8_t row;
+  if (config->channel_known) {
+    (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Actual CH %u / %lu.%03lu MHz",
+                   (unsigned int)config->channel, (unsigned long)(config->center_khz / 1000U),
+                   (unsigned long)(config->center_khz % 1000U));
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "UART %lu %s / Air %u.%u kbps",
+                   (unsigned long)config->uart_baud, uart_formats[config->uart_format],
+                   (unsigned int)(config->air_bps / 1000U), (unsigned int)((config->air_bps % 1000U) / 100U));
+    (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "TX power %u dBm / Packet %u B",
+                   (unsigned int)config->tx_power_dbm, (unsigned int)config->packet_bytes);
+    (void)UiFormat(s_row_text[6], UI_ROW_TEXT_LEN, "Addr %u / NETID %u / %s",
+                   (unsigned int)config->radio_address, (unsigned int)config->net_id,
+                   config->fixed_transmission ? "Fixed" : "Transparent");
+  } else {
+    if (config->busy && config->completed_result >= 4U) {
+      (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Actual CH N/A / Busy (last: %s)",
+                     result_names[config->completed_result]);
+    } else {
+      (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Actual CH N/A / %s", result_names[config->result]);
+    }
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Radio settings N/A");
+    (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "%s", "");
+    (void)UiFormat(s_row_text[6], UI_ROW_TEXT_LEN, "%s", "");
+  }
+  for (row = 3U; row <= 6U; row++) { UiText(s_row_labels[row], s_row_text[row]); }
+}
+
 /** @brief 原位更新本机链路、自动接收的当前对端及教学发送配置。 */
 static void Display_LvglUpdateComm(void)
 {
@@ -2956,15 +2990,14 @@ static void Display_LvglUpdateComm(void)
     (void)UiFormat(s_row_text[3],UI_ROW_TEXT_LEN,"RX(session) %lu   CRC %lu   Drop %lu   Loss est. %.1f%%",(unsigned long)s_comm_state.rx_frames,(unsigned long)s_comm_state.crc_errors,(unsigned long)s_comm_state.rx_drops,s_comm_state.loss_rate_x10/10.0);
     UiText(s_row_labels[2],s_row_text[2]); UiText(s_row_labels[3],s_row_text[3]);
   } else {
-    (void)UiFormat(s_page_info_text,sizeof(s_page_info_text),"Config%s / Node: %s / CH: %s",
+    (void)UiFormat(s_page_info_text,sizeof(s_page_info_text),"Config%s / Node: %s / LoRa: %s",
       (s_comm_state.radio.busy || s_comm_state.address.busy)?" Working":
       ((s_comm_state.result==PX4LITE_LAB_ERROR)?" Rejected":""),
       address[s_comm_state.address.result],radio[s_comm_state.radio.result]);
     (void)UiFormat(s_row_text[0],UI_ROW_TEXT_LEN,"Current Node %u   Saved %u   %s",(unsigned int)s_comm_state.address.current_node_id,(unsigned int)s_comm_state.address.saved_node_id,s_comm_state.address.reboot_pending?"Reboot required":"");
     (void)UiFormat(s_row_text[1],UI_ROW_TEXT_LEN,"Node ID: %u",(unsigned int)s_comm_node);
-    if(s_comm_state.radio.channel_known) { (void)UiFormat(s_row_text[3],UI_ROW_TEXT_LEN,"Actual CH %u / %s",(unsigned int)s_comm_state.radio.channel,radio[s_comm_state.radio.result]); }
-    else { (void)UiFormat(s_row_text[3],UI_ROW_TEXT_LEN,"Actual CH N/A / %s",radio[s_comm_state.radio.result]); }
-    UiText(s_row_labels[0],s_row_text[0]); UiText(s_row_labels[1],s_row_text[1]); UiText(s_row_labels[3],s_row_text[3]);
+    UiText(s_row_labels[0],s_row_text[0]); UiText(s_row_labels[1],s_row_text[1]);
+    UiCommRadioReadback(&s_comm_state.radio, radio);
   }
   if(s_comm_feedback_until_ms && (int32_t)(s_comm_feedback_until_ms-s_last_tick_ms)>0) {
     size_t used=strlen(s_page_info_text);

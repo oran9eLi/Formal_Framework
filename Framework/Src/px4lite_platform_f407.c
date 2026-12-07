@@ -1744,6 +1744,15 @@ void Px4Lite_LoRaCopyConfig(Px4Lite_LoRaConfig_t *out)
   out->completed_result=(uint8_t)value.completed_result; out->completed_write=value.completed_write;
   out->completed_channel=value.completed_channel;
   out->channel_known=value.channel_known; out->channel=value.channel; out->result=(uint8_t)value.result;
+  out->center_khz = value.center_khz;
+  out->uart_baud = value.uart_baud;
+  out->air_bps = value.air_bps;
+  out->radio_address = value.radio_address;
+  out->net_id = value.net_id;
+  out->uart_format = value.uart_format;
+  out->packet_bytes = value.packet_bytes;
+  out->tx_power_dbm = value.tx_power_dbm;
+  out->fixed_transmission = value.fixed_transmission;
   Lora_E22_CopyTxFacts(&out->uart_done,&out->module_idle);
 }
 /** @brief 仅 CommTask 调用，配置请求与正常传输在驱动内串行。 */

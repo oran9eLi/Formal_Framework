@@ -505,8 +505,17 @@ typedef struct {
   uint32_t module_idle; /**< 本机 AUX 空闲帧数。 */
   uint8_t busy; /**< 配置忙标志。 */
   uint8_t ready; /**< 课堂参数和正常模式已确认。 */
-  uint8_t channel_known; /**< 信道读回有效标志。 */
+  uint8_t channel_known; /**< 信道及其余实际参数读回有效标志。 */
   uint8_t channel; /**< 实际 CH，0..83。 */
+  uint32_t center_khz; /**< 信道中心频率，kHz。 */
+  uint32_t uart_baud; /**< 模块正常模式串口速率，bit/s。 */
+  uint16_t air_bps; /**< 空中速率，bit/s。 */
+  uint16_t radio_address; /**< 模块地址，区别于 MAVLink Node ID。 */
+  uint8_t net_id; /**< 无线网络 ID，0..255。 */
+  uint8_t uart_format; /**< 0 为 8N1，1 为 8O1，2 为 8E1。 */
+  uint8_t packet_bytes; /**< 串口分包长度，字节。 */
+  uint8_t tx_power_dbm; /**< 模块发射功率档位，dBm。 */
+  uint8_t fixed_transmission; /**< 1 为定点传输，0 为透明传输。 */
   uint8_t result; /**< 0 未知、1 忙、2 就绪、3 配置不匹配、4 超时、5 I/O、6 验证失败。 */
 } Px4Lite_LoRaConfig_t;
 /** @brief 只复制已发布配置与传输事实。 */
