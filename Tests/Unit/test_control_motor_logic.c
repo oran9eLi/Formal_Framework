@@ -10,6 +10,7 @@
 
 #include "px4lite_config.h"
 #include "px4lite_control.h"
+#include "px4lite_modules.h"
 #include "px4lite_platform.h"
 #include "px4lite_topics.h"
 
@@ -25,6 +26,8 @@ static Px4Lite_State_t g_control_state;
 static uint16_t g_control_fault;
 static Px4Lite_State_t g_imu_state;
 static Px4Lite_State_t g_baro_state;
+static Px4Lite_DrivePowerSample_t g_drive_power;
+static uint8_t g_fail_high_write;
 
 static void ResetHarness(void)
 {
@@ -38,6 +41,8 @@ static void ResetHarness(void)
   g_control_fault = 0U;
   g_imu_state     = PX4LITE_STATE_ONLINE;
   g_baro_state    = PX4LITE_STATE_ONLINE;
+  memset(&g_drive_power, 0, sizeof(g_drive_power));
+  g_fail_high_write = 0U;
   g_now_ms        = 1000U;
   ResetBatteryFixture();
 }
@@ -65,9 +70,13 @@ Px4Lite_Result_t Px4Lite_MotorInit(void)
 Px4Lite_Result_t Px4Lite_MotorWritePulseUs(uint8_t channel, uint16_t pulse_us)
 {
   if (channel >= PX4LITE_MOTOR_COUNT) { return PX4LITE_INVALID_PARAM; }
+  if (g_fail_high_write && channel == 2U && pulse_us == PX4LITE_CONTROL_ESC_MAX_PULSE_US) { return PX4LITE_IO_ERROR; }
   g_pulse_us[channel] = pulse_us;
   return PX4LITE_OK;
 }
+
+/** @brief 测试替身只提供明确的新动力输入事实。 */
+void Px4Lite_CopyDrivePowerSample(Px4Lite_DrivePowerSample_t *out) { *out = g_drive_power; }
 
 Px4Lite_Result_t Px4Lite_MotorDisarmAll(void)
 {
@@ -925,11 +934,96 @@ static int TestPowerGateStartupAndLimits(void)
   return failures;
 }
 
+/** @brief 推进一步并置入与控制周期对齐的动力输入事实。 */
+static void TickEscPower(Px4Lite_DrivePowerState_t state, uint32_t mv)
+{
+  g_now_ms += PX4LITE_CONTROL_PERIOD_MS;
+  g_drive_power = (Px4Lite_DrivePowerSample_t){g_now_ms, mv, state};
+  g_battery_live = (uint8_t)(state == PX4LITE_DRIVE_POWER_ON);
+  g_battery_ready = g_battery_live;
+  if (g_battery_live) { g_battery_mv = mv; }
+  Px4Lite_ControlRun(g_now_ms);
+}
+
+/** @brief 验证断电准备、上电时低端可立即发出、退出和异常撤收。 */
+static int TestManualEscCalibration(void)
+{
+  int failures = 0;
+  Px4Lite_EscCalStatus_t status;
+  unsigned i;
+  uint8_t locked;
+
+  ResetHarness();
+  (void)Px4Lite_ControlModuleInit();
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  failures += ExpectU32("ESC begin while locked", Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH), PX4LITE_OK);
+  Px4Lite_ControlRun(g_now_ms);
+  failures += ExpectU32("ESC ignores old off sample", g_pulse_us[0], PX4LITE_CONTROL_ESC_MIN_PULSE_US);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) {
+    failures += ExpectU32("ESC high all channels", g_pulse_us[i], PX4LITE_CONTROL_ESC_MAX_PULSE_US);
+  }
+  failures += ExpectU32("ESC rejects normal commands", Px4Lite_ControlSetMotorThrottlePercent(0U, 12U), PX4LITE_BUSY);
+  failures += ExpectU32("ESC rejects maintenance lock", Px4Lite_ControlBeginConfigMaintenance(), PX4LITE_NOT_READY);
+  failures += ExpectU32("ESC low before first powered sample", Px4Lite_ControlEscCalibrate(PX4LITE_ESC_LOW), PX4LITE_OK);
+  failures += ExpectU32("ESC low written immediately", g_pulse_us[0], PX4LITE_CONTROL_ESC_MIN_PULSE_US);
+  failures += ExpectU32("ESC finish requires actual battery", Px4Lite_ControlEscCalibrate(PX4LITE_ESC_FINISH), PX4LITE_NOT_READY);
+  TickEscPower(PX4LITE_DRIVE_POWER_ON, 12000U);
+  failures += ExpectU32("ESC blocks unlock while powered", Px4Lite_ControlSetMotorLocked(0U), PX4LITE_NOT_READY);
+  failures += ExpectU32("ESC finish requires disconnect", Px4Lite_ControlEscCalibrate(PX4LITE_ESC_FINISH), PX4LITE_NOT_READY);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  failures += ExpectU32("ESC sequence end", Px4Lite_ControlEscCalibrate(PX4LITE_ESC_FINISH), PX4LITE_OK);
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC finished stage", status.phase, PX4LITE_ESC_CAL_FINISHED);
+  (void)Px4Lite_ControlGetMotorLocked(&locked);
+  failures += ExpectU32("ESC remains locked", locked, 1U);
+
+  (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);
+  TickEscPower(PX4LITE_DRIVE_POWER_ON, 12000U);
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC no high with battery present", status.reason, PX4LITE_ESC_CAL_POWER_ON);
+  failures += ExpectU32("ESC stayed low", g_pulse_us[0], PX4LITE_CONTROL_ESC_MIN_PULSE_US);
+
+  (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  for (i = 0U; i < PX4LITE_ESC_CAL_HIGH_MAX_MS/PX4LITE_CONTROL_PERIOD_MS; i++) {
+    TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  }
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC high timeout", status.reason, PX4LITE_ESC_CAL_TIMEOUT);
+  failures += ExpectU32("ESC timeout cuts waveform", g_pulse_us[0], 0U);
+  failures += ExpectU32("ESC timeout cannot send high again", Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH), PX4LITE_NOT_READY);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+
+  (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  (void)Px4Lite_ControlEmergencyStop(g_now_ms);
+  TickEscPower(PX4LITE_DRIVE_POWER_ON, 12000U);
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC emergency stop phase", status.phase, PX4LITE_ESC_CAL_ABORTED);
+  failures += ExpectU32("ESC no replay and no low command after power", g_pulse_us[0], 0U);
+
+  (void)Px4Lite_ControlModuleInit();
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);
+  g_fail_high_write = 1U;
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC partial write reported", status.reason, PX4LITE_ESC_CAL_PWM_ERROR);
+  for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) {
+    failures += ExpectU32("ESC partial write withdrawn", g_pulse_us[i], 0U);
+  }
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  failures += ExpectU32("ESC normal minimum restored after disconnect", g_pulse_us[0], PX4LITE_CONTROL_ESC_MIN_PULSE_US);
+  return failures;
+}
+
 int main(void)
 {
   int failures = 0;
 
   failures += TestPowerGateStartupAndLimits();
+  failures += TestManualEscCalibration();
 
   failures += TestThrottleMappingAndPublish();
   failures += TestThrottleTargetPublishesDuringArm();

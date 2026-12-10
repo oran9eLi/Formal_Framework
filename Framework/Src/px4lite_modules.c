@@ -35,6 +35,15 @@
 #include <string.h>
 
 static Px4Lite_ModuleStatus_t s_status[PX4LITE_MODULE_COUNT];
+static Px4Lite_DrivePowerSample_t s_drive_power_sample;
+
+/** @brief 复制最近的动力输入结果。 */
+void Px4Lite_CopyDrivePowerSample(Px4Lite_DrivePowerSample_t *out)
+{
+  taskENTER_CRITICAL();
+  *out = s_drive_power_sample;
+  taskEXIT_CRITICAL();
+}
 static uint32_t s_status_version;
 #define MODULE_BIT(id) (1UL << (id))
 #define MODULE_EXPERIMENT_MASK (MODULE_BIT(PX4LITE_MODULE_GNSS) | MODULE_BIT(PX4LITE_MODULE_IMU) | \
@@ -518,6 +527,7 @@ Px4Lite_Result_t Px4Lite_ModulesInit(void)
   uint32_t i;
 
   memset(s_status, 0, sizeof(s_status));
+  memset(&s_drive_power_sample, 0, sizeof(s_drive_power_sample));
   memset(&s_experiment_display, 0, sizeof(s_experiment_display));
   s_experiment_pending = 0U;
   s_experiment_local_open = 0U;
@@ -770,6 +780,11 @@ static void Px4Lite_PowerWorkRun(uint32_t now_ms)
     memset(&sample, 0, sizeof(sample));
     result = (index == 0U) ? Px4Lite_BatteryRead(&sample) : Px4Lite_Battery2Read(&sample);
     if ((index == 1U) && (result == PX4LITE_BUSY)) {
+      taskENTER_CRITICAL();
+      s_drive_power_sample.state = PX4LITE_DRIVE_POWER_PENDING;
+      s_drive_power_sample.measured_ms = now_ms;
+      s_drive_power_sample.voltage_mv = 0U;
+      taskEXIT_CRITICAL();
       fact->retry_pending = 1U;
       continue;
     }
@@ -815,6 +830,17 @@ static void Px4Lite_PowerWorkRun(uint32_t now_ms)
 #endif
       fact->io_failed = 1U;
       Px4Lite_RecordSensorIoError(PX4LITE_MODULE_BATTERY, now_ms);
+    }
+    if (index == 1U && result != PX4LITE_IDLE) {
+      /* 先发布原 Battery2 输出门禁事实，再让校准看到同轮动力状态。 */
+      Px4Lite_DrivePowerState_t state = PX4LITE_DRIVE_POWER_FAULT;
+      if (result == PX4LITE_OK) { state = PX4LITE_DRIVE_POWER_ON; }
+      else if (result == PX4LITE_NOT_READY) { state = PX4LITE_DRIVE_POWER_OFF; }
+      taskENTER_CRITICAL();
+      s_drive_power_sample.state = state;
+      s_drive_power_sample.measured_ms = (state == PX4LITE_DRIVE_POWER_ON) ? sample.header.sample_time_ms : now_ms;
+      s_drive_power_sample.voltage_mv = sample.voltage_mv;
+      taskEXIT_CRITICAL();
     }
   }
   if (published != 0U) { Px4Lite_PowerPublishStatus(Px4Lite_PlatformGetMs()); }

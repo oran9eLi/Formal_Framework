@@ -24,6 +24,23 @@ static Px4Lite_ModuleStatus_t s_framework_status;
 static Px4Lite_SensorGnss_t s_framework_gnss;
 static Px4Lite_SensorImu_t s_framework_imu;
 static Px4Lite_MotorOutputs_t s_framework_motor;
+static Px4Lite_EscCalStatus_t s_esc_mock;
+static unsigned s_esc_calls;
+
+/** @brief UI 专项模拟 Control 已确认的校准阶段与脉宽。 */
+Px4Lite_Result_t Px4Lite_ControlEscCalibrate(Px4Lite_EscCalAction_t action)
+{
+  s_esc_calls++;
+  if (action == PX4LITE_ESC_HIGH) { s_esc_mock.phase = PX4LITE_ESC_CAL_CHECK_OFF; }
+  else if (action == PX4LITE_ESC_LOW) {
+    s_esc_mock.phase = PX4LITE_ESC_CAL_LOW;
+    s_esc_mock.output_us = 1000U;
+  } else if (action == PX4LITE_ESC_CANCEL) { s_esc_mock.phase = PX4LITE_ESC_CAL_ABORTED; }
+  return PX4LITE_OK;
+}
+
+Px4Lite_Result_t Px4Lite_ControlCopyEscCalibration(Px4Lite_EscCalStatus_t *out)
+{ *out = s_esc_mock; return PX4LITE_OK; }
 static Px4Lite_AttitudeStatus_t s_bias_status;
 static unsigned s_bias_calls;
 static Px4Lite_AttitudeAction_t s_last_bias_action;
@@ -1411,6 +1428,42 @@ static void TestMotorAttitudeTools(void)
   AssertLabelContains(s_row_labels[0], "Choose settings");
 }
 
+/** @brief 验证电机入口、断电时的校准控件与离页取消，不调用真实 PWM。 */
+static void TestEscCalibrationPage(void)
+{
+  UiButton_t *high;
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_MOTOR) == DISPLAY_OK);
+  CompleteLayout();
+  AssertLabelContains(RadioButton(UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ESC_CAL)->label, "ESC Cal >");
+  s_esc_mock.min_us = 1000U;
+  s_esc_mock.max_us = 2000U;
+  s_esc_mock.power_off = 1U;
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_ESC_CAL) == DISPLAY_OK);
+  CompleteLayout();
+  AssertLabelContains(s_page_info, "Off confirmed");
+  high = RadioButton(UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH);
+  assert(high->obj->state & LV_STATE_DISABLED);
+  assert(!(s_motor_pwm_bars[0]->state & LV_STATE_DISABLED));
+  UiEscCalAction(PX4LITE_ESC_HIGH);
+  assert(!s_esc_calls);
+  s_esc_cal_percent = 100U;
+  Display_LvglUpdateEscCalibration();
+  assert(!(high->obj->state & LV_STATE_DISABLED));
+  UiEscCalAction(PX4LITE_ESC_HIGH);
+  Display_LvglUpdateEscCalibration();
+  AssertLabelContains(s_page_info, "Checking battery off");
+  s_esc_mock.phase = PX4LITE_ESC_CAL_HIGH;
+  s_esc_mock.output_us = 2000U;
+  Display_LvglUpdateEscCalibration();
+  AssertLabelContains(s_row_labels[1], "2000 us");
+  assert(!(RadioButton(UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW)->obj->state & LV_STATE_DISABLED));
+  UiEscCalAction(PX4LITE_ESC_LOW);
+  Display_LvglUpdateEscCalibration();
+  AssertLabelContains(s_row_labels[1], "1000 us");
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_MOTOR) == DISPLAY_OK);
+  assert(s_esc_calls == 3U && s_esc_mock.phase == PX4LITE_ESC_CAL_ABORTED);
+}
+
 int main(void)
 {
   TestRoutes();
@@ -1432,6 +1485,7 @@ int main(void)
   TestImuRecords();
   TestBiasMode();
   TestMotorAttitudeTools();
+  TestEscCalibrationPage();
   puts("module pages: five routes, reopen, navigation, readings, alarms, LoRa Lab settings, verification, isolation and controls PASS");
   return 0;
 }

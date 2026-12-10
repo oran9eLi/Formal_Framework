@@ -89,7 +89,8 @@ typedef enum {
   UI_ACTION_OBSERVE_RUN, UI_ACTION_OBSERVE_FREEZE, UI_ACTION_OBSERVE_REF, UI_ACTION_RECORD_RUN, UI_ACTION_RECORD_INTERVAL,
   UI_ACTION_MOTOR_LOCK,
   UI_ACTION_MODULE_OPEN, UI_ACTION_RADIO_VIEW, UI_ACTION_RADIO_SETTING, UI_ACTION_RADIO_COMMAND,
-  UI_ACTION_IMU_VIEW, UI_ACTION_IMU_TOOL, UI_ACTION_MOTOR_HOLD, UI_ACTION_ATTITUDE_SIM
+  UI_ACTION_IMU_VIEW, UI_ACTION_IMU_TOOL, UI_ACTION_MOTOR_HOLD, UI_ACTION_ATTITUDE_SIM,
+  UI_ACTION_ESC_CAL
 } UiAction_t;
 /** @brief 固定按钮描述；参数仅由显示任务修改。 */
 typedef struct {
@@ -98,6 +99,12 @@ typedef struct {
   UiAction_t action; /**< 当前页面动作。 */
   uint16_t argument; /**< 页面、动作或节点编号。 */
 } UiButton_t;
+
+static uint8_t s_esc_cal_percent; /**< 校准页临时滑条位置，不联动普通油门。 */
+static uint8_t s_esc_cal_touched; /**< 最近已确认按在校准滑条上的手势。 */
+static Px4Lite_EscCalPhase_t s_esc_cal_page_phase;
+static Px4Lite_Result_t s_esc_cal_request;
+static void UiEscCalAction(Px4Lite_EscCalAction_t action);
 
 /** @brief 仿真设置与运行结果分离，换选项后仍能查看上次结果。 */
 static App_AttitudeSimConfig_t s_sim_config = {APP_SIM_PD, APP_SIM_CALM, 30U, 0};
@@ -883,6 +890,21 @@ static void Display_LvglMotorSliderEventCb(lv_event_t *event)
   motor_index = (uint8_t)((uint16_t)id - (uint16_t)DISPLAY_HMI_VAR_MOTOR_PWM_1);
   target_id = (Display_HmiVariableId_t)((uint16_t)DISPLAY_HMI_VAR_MOTOR_TARGET_1 + motor_index);
 
+  if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL && motor_index == 0U) {
+    if (s_layout_requested || s_layout_stage != 0U || s_control_update_active) { return; }
+    if (code == LV_EVENT_PRESSED) { s_esc_cal_touched = 1U; }
+    else if (code == LV_EVENT_PRESS_LOST) { s_esc_cal_touched = 0U; }
+    else if (s_esc_cal_touched && (code == LV_EVENT_VALUE_CHANGED || code == LV_EVENT_RELEASED)) {
+      s_esc_cal_percent = Display_LvglClampPercent(lv_slider_get_value(slider));
+      s_content_pending = 1U;
+      if (code == LV_EVENT_RELEASED) {
+        s_esc_cal_touched = 0U;
+        if (s_esc_cal_page_phase == PX4LITE_ESC_CAL_HIGH && s_esc_cal_percent == 0U) { UiEscCalAction(PX4LITE_ESC_LOW); }
+      }
+    }
+    return;
+  }
+
 
   if(s_current_lvgl_page==DISPLAY_HMI_PAGE_HIDDEN && s_comm_view==UI_COMM_CONFIG && motor_index==0U) {
     if(code==LV_EVENT_VALUE_CHANGED && !s_control_update_active) {
@@ -1660,6 +1682,20 @@ static void UiMotorHoldClick(const UiButton_t *button)
   s_content_pending = 1U;
 }
 
+/** @brief 校准滑条只选择位置，高端还需显式确认。 */
+static void UiEscCalAction(Px4Lite_EscCalAction_t action)
+{
+  if (action == PX4LITE_ESC_HIGH && s_esc_cal_percent != 100U) { return; }
+  s_esc_cal_request = App_RequestEscCalibration(action);
+  if (s_esc_cal_request == PX4LITE_OK && action != PX4LITE_ESC_HIGH) {
+    s_esc_cal_percent = 0U;
+    s_control_update_active = 1U;
+    lv_slider_set_value(s_motor_pwm_bars[0], 0, LV_ANIM_OFF);
+    s_control_update_active = 0U;
+  }
+  s_content_pending = 1U;
+}
+
 /** @brief 清空跨停采再启动的显示缓存，等待后续正常快照刷新。 */
 static void UiInvalidateExperimentValues(uint32_t changed)
 {
@@ -1811,6 +1847,8 @@ static void UiButtonEvent(lv_event_t *event)
       UiImuClick(button); break;
     case UI_ACTION_ATTITUDE_SIM:
       UiAttitudeSimClick(button); break;
+    case UI_ACTION_ESC_CAL:
+      UiEscCalAction((Px4Lite_EscCalAction_t)button->argument); break;
     case UI_ACTION_MOTOR_HOLD:
       UiMotorHoldClick(button); break;
     case UI_ACTION_PAGE:
@@ -2186,6 +2224,7 @@ static void Display_LvglLayoutChrome(void)
 #endif
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL) { title = "Serial"; }
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ATTITUDE_SIM) { title = "Attitude Sim"; }
+  else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL) { title = "ESC Cal"; }
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_OBSERVE) { title = "Observe"; }
 #endif
@@ -2347,6 +2386,7 @@ static void Display_LvglLayoutMotor(void)
   static const char * const names[4] = {"Motor 1", "Motor 2", "Motor 3", "Motor 4"};
   UiPanel(0U, 8, 62, 784, 272);
   mode = UiButton("", 548, 76, 108, 42, UI_ACTION_MOTOR_MODE, 0, 0x173749);
+  (void)UiButton("ESC Cal >", 676, 5, 112, 48, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ESC_CAL, 0x173749);
   (void)UiButton("Details >", 666, 76, 110, 42, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749);
   s_value_slots[DISPLAY_HMI_VAR_MOTOR_CONTROL_MODE].label = mode->label;
   Display_LvglFormatValue(DISPLAY_HMI_VAR_MOTOR_CONTROL_MODE, s_values[DISPLAY_HMI_VAR_MOTOR_CONTROL_MODE],
@@ -3145,6 +3185,102 @@ static void Display_LvglLayoutAttitudeSim(void)
   (void)UiButton("Start", 24, 292, 150, 34, UI_ACTION_ATTITUDE_SIM, UI_SIM_START, 0x214C36);
   (void)UiButton("Reset", 186, 292, 150, 34, UI_ACTION_ATTITUDE_SIM, UI_SIM_RESET, 0x173749);
   Display_LvglUpdateAttitudeSim();
+}
+
+/** @brief 校准显示只反映实际状态，四路共用一个手动端点选择滑条。 */
+static void Display_LvglUpdateEscCalibration(void)
+{
+  static const char *const phase_names[] = {"Ready", "Checking battery off", "High PWM", "Low PWM", "Sequence ended", "Canceled"};
+  static const char *const reasons[] = {"", "Battery connected. Disconnect it first.", "No fresh battery-off reading.",
+    "Battery reading or voltage invalid.", "Timed out. Disconnect the motor battery.", "Stopped by user.", "PWM error. Disconnect the motor battery now."};
+  Px4Lite_EscCalStatus_t st;
+  uint8_t i, ready, finish;
+  Px4Lite_Result_t result = App_CopyEscCalibration(&st);
+
+  s_secondary_due_ms = s_last_tick_ms + 150U;
+  s_content_pending = 0U;
+  s_row_written = 0U;
+  if (result != PX4LITE_OK) { memset(&st, 0, sizeof(st)); }
+  if (st.phase == PX4LITE_ESC_CAL_ABORTED && s_esc_cal_page_phase != st.phase) {
+    s_esc_cal_touched = 0U;
+    s_esc_cal_percent = 0U;
+    s_control_update_active = 1U;
+    lv_slider_set_value(s_motor_pwm_bars[0], 0, LV_ANIM_OFF);
+    s_control_update_active = 0U;
+  }
+  s_esc_cal_page_phase = st.phase;
+  ready = (uint8_t)(result == PX4LITE_OK && !st.signal_stopped && (st.phase == PX4LITE_ESC_CAL_IDLE ||
+      st.phase == PX4LITE_ESC_CAL_ABORTED || st.phase == PX4LITE_ESC_CAL_FINISHED));
+  finish = (uint8_t)(st.phase == PX4LITE_ESC_CAL_LOW && st.power_seen && st.power_off);
+  for (i = 0U; i < s_button_used; i++) {
+    UiButton_t *b = &s_buttons[i];
+    if (b->action != UI_ACTION_ESC_CAL) { continue; }
+    if ((b->argument == PX4LITE_ESC_HIGH && !(ready && s_esc_cal_percent == 100U)) ||
+        (b->argument == PX4LITE_ESC_LOW && st.phase != PX4LITE_ESC_CAL_HIGH) ||
+        (b->argument == PX4LITE_ESC_FINISH && !finish)) { lv_obj_add_state(b->obj, LV_STATE_DISABLED); }
+    else { lv_obj_clear_state(b->obj, LV_STATE_DISABLED); }
+  }
+  if (ready || st.phase == PX4LITE_ESC_CAL_HIGH) { lv_obj_clear_state(s_motor_pwm_bars[0], LV_STATE_DISABLED); }
+  else { lv_obj_add_state(s_motor_pwm_bars[0], LV_STATE_DISABLED); }
+  if (result != PX4LITE_OK) {
+    UiText(s_page_info, "ESC Calibration unavailable");
+  } else {
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "%s / Motor battery: %s",
+      phase_names[st.phase], st.power_off ? "Off confirmed" : "Off not confirmed");
+    UiText(s_page_info, s_page_info_text);
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "PWM Min %u us    PWM Max %u us    Select %u%%",
+      (unsigned)st.min_us, (unsigned)st.max_us, (unsigned)s_esc_cal_percent);
+    if (st.signal_stopped) { (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "PWM off on Motors 1-4"); }
+    else if (st.output_us != 0U) {
+      (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Sent to Motors 1-4: %u us", (unsigned)st.output_us);
+    } else { (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Sent to Motors 1-4: N/A"); }
+    switch (st.phase) {
+      case PX4LITE_ESC_CAL_CHECK_OFF:
+        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Keep the motor battery disconnected until High PWM."); break;
+      case PX4LITE_ESC_CAL_HIGH:
+        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Connect motor battery. On two short beeps, press Set Low."); break;
+      case PX4LITE_ESC_CAL_LOW:
+        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "%s", st.power_seen ?
+          "Confirm ESC response, disconnect motor battery, then Finish." : "Keep low. Waiting for a valid powered reading."); break;
+      case PX4LITE_ESC_CAL_FINISHED:
+        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Reconnect normally and verify at low throttle."); break;
+      case PX4LITE_ESC_CAL_ABORTED:
+        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "%s", reasons[st.reason]); break;
+      default:
+        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "No props. Lock motors and disconnect the motor battery."); break;
+    }
+    if (st.signal_stopped) {
+      (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Disconnect motor battery before retrying.");
+    }
+    if (s_esc_cal_request != PX4LITE_OK) {
+      (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Request unavailable. Check the lock and stage.");
+    }
+  }
+  UiRowsFinish(4U, "");
+}
+
+/** @brief 复用已有滑条对象及固定按钮池，急停始终有本页入口。 */
+static void Display_LvglLayoutEscCalibration(void)
+{
+  unsigned i;
+  UiPanel(0U, 8, 62, 784, 272);
+  s_page_info = UiLabel("", 24, 75, 748, &lv_font_montserrat_16, UI_COLOR_ACCENT);
+  for (i = 0U; i < 4U; i++) {
+    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(111 + i*32), 750, &lv_font_montserrat_16, UI_COLOR_TEXT);
+  }
+  s_control_update_active = 1U;
+  lv_slider_set_range(s_motor_pwm_bars[0], 0, 100);
+  lv_slider_set_value(s_motor_pwm_bars[0], s_esc_cal_percent, LV_ANIM_OFF);
+  s_control_update_active = 0U;
+  lv_obj_set_pos(s_motor_pwm_bars[0], 26, 246);
+  lv_obj_set_size(s_motor_pwm_bars[0], 746, 24);
+  lv_obj_clear_flag(s_motor_pwm_bars[0], LV_OBJ_FLAG_HIDDEN);
+  (void)UiButton("Send High", 24, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH, 0x214C36);
+  (void)UiButton("Set Low", 176, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW, 0x214C36);
+  (void)UiButton("Finish", 328, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_FINISH, 0x173749);
+  (void)UiButton("Cancel", 480, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_CANCEL, 0x173749);
+  (void)UiButton("E-Stop", 632, 289, 144, 36, UI_ACTION_ESTOP, 0, 0x782538);
+  Display_LvglUpdateEscCalibration();
 }
 
 /** @brief 活动告警分页，全部 16 项可读；无数据与无活动告警独立表达。 */
@@ -4213,6 +4349,7 @@ static void Display_LvglLayout(void)
 #endif
     case DISPLAY_HMI_PAGE_SERIAL: Display_LvglLayoutSerial(); break;
     case DISPLAY_HMI_PAGE_ATTITUDE_SIM: Display_LvglLayoutAttitudeSim(); break;
+    case DISPLAY_HMI_PAGE_ESC_CAL: Display_LvglLayoutEscCalibration(); break;
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
     case DISPLAY_HMI_PAGE_OBSERVE: Display_LvglLayoutObservation(); break;
 #endif
@@ -4323,6 +4460,8 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
 #endif
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_RECORD && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateRecording();s_secondary_due_ms=now_ms+200U; }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateSerial();s_secondary_due_ms=now_ms+200U; }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL &&
+             (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateEscCalibration(); }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ATTITUDE_SIM && (s_content_pending ||
              s_sim_rendered_status != App_AttitudeSimResult()->status ||
              (s_sim_rendered_status == APP_SIM_RUNNING && (int32_t)(now_ms-s_secondary_due_ms)>=0))) {
@@ -4497,8 +4636,19 @@ Display_Result_t Display_LvglSetPage(Display_HmiPage_t page)
 #else
   if (page == DISPLAY_HMI_PAGE_INSPECTOR || page == DISPLAY_HMI_PAGE_NMEA) { return DISPLAY_ERROR; }
 #endif
+  if (page != s_current_lvgl_page && s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL) {
+    if (App_RequestEscCalibration(PX4LITE_ESC_CANCEL) != PX4LITE_OK) {
+      s_content_pending = 1U;
+      return DISPLAY_ERROR;
+    }
+  }
   if (page <= DISPLAY_HMI_PAGE_ALARM) { s_primary_page = page; }
   if (page != s_current_lvgl_page) { s_motor_held = 0U; }
+  if (page == DISPLAY_HMI_PAGE_ESC_CAL && page != s_current_lvgl_page) {
+    s_esc_cal_percent = 0U;
+    s_esc_cal_touched = 0U;
+    s_esc_cal_request = PX4LITE_OK;
+  }
   s_imu_view = UI_IMU_CLOSED;
   if (page == DISPLAY_HMI_PAGE_DETAILS) {
     s_details_kind = s_primary_page == DISPLAY_HMI_PAGE_FLIGHT ? UI_DETAILS_POWER :

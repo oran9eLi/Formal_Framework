@@ -14,6 +14,39 @@
 
 #include "px4lite_types.h"
 
+/** @brief 仅本机可提交的电调手动校准操作。 */
+typedef enum { PX4LITE_ESC_HIGH, PX4LITE_ESC_LOW, PX4LITE_ESC_FINISH, PX4LITE_ESC_CANCEL } Px4Lite_EscCalAction_t;
+
+/** @brief 校准过程；FINISHED 仅表示主控端操作结束。 */
+typedef enum {
+  PX4LITE_ESC_CAL_IDLE, PX4LITE_ESC_CAL_CHECK_OFF, PX4LITE_ESC_CAL_HIGH,
+  PX4LITE_ESC_CAL_LOW, PX4LITE_ESC_CAL_FINISHED, PX4LITE_ESC_CAL_ABORTED
+} Px4Lite_EscCalPhase_t;
+
+/** @brief 校准终止原因，与正常油门控制状态独立。 */
+typedef enum {
+  PX4LITE_ESC_CAL_OK, PX4LITE_ESC_CAL_POWER_ON, PX4LITE_ESC_CAL_POWER_UNKNOWN,
+  PX4LITE_ESC_CAL_POWER_FAULT, PX4LITE_ESC_CAL_TIMEOUT, PX4LITE_ESC_CAL_STOP, PX4LITE_ESC_CAL_PWM_ERROR
+} Px4Lite_EscCalReason_t;
+
+/** @brief 供显示读取的本机手动校准状态。 */
+typedef struct {
+  uint32_t elapsed_ms;            /**< 当前阶段已经历的毫秒数。 */
+  Px4Lite_EscCalPhase_t phase;    /**< 校准进度。 */
+  Px4Lite_EscCalReason_t reason;  /**< 中止时的原因。 */
+  uint16_t min_us;                /**< 控制器低端脉宽，单位 µs。 */
+  uint16_t max_us;                /**< 控制器高端脉宽，单位 µs。 */
+  uint16_t output_us;             /**< 校准实际成功写入的共同脉宽，0 表示未知。 */
+  uint8_t power_seen;             /**< 本轮曾收到有效动力电压。 */
+  uint8_t power_off;              /**< 最近动力输入测量明确为未接入。 */
+  uint8_t signal_stopped;         /**< 四路 PWM 已撤掉，等动力断电后恢复常规停机脉宽。 */
+} Px4Lite_EscCalStatus_t;
+
+/** @brief 本机人工提交一次校准动作，保持原电机人工锁。 */
+Px4Lite_Result_t Px4Lite_ControlEscCalibrate(Px4Lite_EscCalAction_t action);
+/** @brief 复制校准状态和脉宽读数，调用方不得改写。 */
+Px4Lite_Result_t Px4Lite_ControlCopyEscCalibration(Px4Lite_EscCalStatus_t *out);
+
 /** @brief CNS V0.1 动作编号；与专用声光播放器共用，不等同 MAVLink command。 */
 typedef enum {
   PX4LITE_CNS_ARM = 1,             /**< 低音后使四路进入怠速，成功后才解锁。 */

@@ -507,6 +507,11 @@ Px4Lite_Result_t App_CopyEnvironment(App_EnvironmentSnapshot_t *out, uint32_t no
  */
 Px4Lite_Result_t App_CopyMotor(App_MotorSnapshot_t *out, uint32_t now_ms);
 
+/** @brief 本机电调手动校准操作，普通油门接口保持独立。 */
+Px4Lite_Result_t App_RequestEscCalibration(Px4Lite_EscCalAction_t action);
+/** @brief 读取本机电调校准阶段及实际输出。 */
+Px4Lite_Result_t App_CopyEscCalibration(Px4Lite_EscCalStatus_t *out);
+
 /**
  * @brief 本机人工上锁/解锁，1 上锁并撤收、0 解锁后进行 ESC 最小脉宽预备。
  * @note 不提交非零油门；远端显示模式拒绝，本机底层失败仍保持上锁。

@@ -12,6 +12,22 @@
 #define PX4LITE_MODULES_H
 
 #include "px4lite_types.h"
+
+/** @brief 最近一轮动力输入的检测结果，独立于电压/电流显示有效位。 */
+typedef enum {
+  PX4LITE_DRIVE_POWER_UNKNOWN, PX4LITE_DRIVE_POWER_OFF, PX4LITE_DRIVE_POWER_PENDING,
+  PX4LITE_DRIVE_POWER_ON, PX4LITE_DRIVE_POWER_FAULT
+} Px4Lite_DrivePowerState_t;
+
+/** @brief 动力输入事实由 Sensor 发布，供 Control 只读复制。 */
+typedef struct {
+  uint32_t measured_ms;            /**< 检测或恢复阶段更新时间，单位 ms。 */
+  uint32_t voltage_mv;             /**< 指示 ON 时有效的动力电压，单位 mV。 */
+  Px4Lite_DrivePowerState_t state; /**< 输入状态；OFF 来自明确的未接入结果。 */
+} Px4Lite_DrivePowerSample_t;
+
+/** @brief 复制动力输入检测结果，测量本身由 Sensor 任务完成。 */
+void Px4Lite_CopyDrivePowerSample(Px4Lite_DrivePowerSample_t *out);
 #include "px4lite_attitude.h"
 #include "px4lite_imu_lab.h"
 

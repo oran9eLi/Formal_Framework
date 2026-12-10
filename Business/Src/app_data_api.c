@@ -464,6 +464,21 @@ Px4Lite_Result_t App_CopyMotor(App_MotorSnapshot_t *out, uint32_t now_ms)
   return PX4LITE_OK;
 }
 
+/** @brief 校准仅由本机屏幕发起，取消在模式切换时仍然可用。 */
+Px4Lite_Result_t App_RequestEscCalibration(Px4Lite_EscCalAction_t action)
+{
+  if (action != PX4LITE_ESC_CANCEL && App_GetRemoteDisplayMode() == PX4LITE_REMOTE_MODE_REMOTE) {
+    return PX4LITE_NOT_READY;
+  }
+  return Px4Lite_ControlEscCalibrate(action);
+}
+
+/** @brief 复制本机校准结果。 */
+Px4Lite_Result_t App_CopyEscCalibration(Px4Lite_EscCalStatus_t *out)
+{
+  return Px4Lite_ControlCopyEscCalibration(out);
+}
+
 /** @brief 人工锁只操作本机控制器，远端显示不会把按钮命令发送到其他节点。 */
 Px4Lite_Result_t App_SetMotorLocked(uint8_t locked)
 {

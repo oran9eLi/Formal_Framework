@@ -17,6 +17,28 @@
 #include "px4lite_bmi088_uplink.h"
 #include "px4lite_lora_lab.h"
 
+/** @brief 未合编动力检测与校准控制的测试只提供未知/不可用状态。 */
+#if defined(HOST_CNS_STUB_Px4Lite_CopyDrivePowerSample)
+__attribute__((externally_visible)) void Px4Lite_CopyDrivePowerSample(Px4Lite_DrivePowerSample_t *out)
+{ *out = (Px4Lite_DrivePowerSample_t){0}; }
+#endif
+#if defined(HOST_CNS_STUB_Px4Lite_ControlEscCalibrate)
+__attribute__((externally_visible)) Px4Lite_Result_t Px4Lite_ControlEscCalibrate(Px4Lite_EscCalAction_t action)
+{ return action == PX4LITE_ESC_CANCEL ? PX4LITE_OK : PX4LITE_NOT_READY; }
+#endif
+#if defined(HOST_CNS_STUB_Px4Lite_ControlCopyEscCalibration)
+__attribute__((externally_visible)) Px4Lite_Result_t Px4Lite_ControlCopyEscCalibration(Px4Lite_EscCalStatus_t *out)
+{ (void)out; return PX4LITE_NOT_READY; }
+#endif
+#if defined(HOST_CNS_STUB_App_RequestEscCalibration)
+__attribute__((externally_visible)) Px4Lite_Result_t App_RequestEscCalibration(Px4Lite_EscCalAction_t action)
+{ return action == PX4LITE_ESC_CANCEL ? PX4LITE_OK : PX4LITE_NOT_READY; }
+#endif
+#if defined(HOST_CNS_STUB_App_CopyEscCalibration)
+__attribute__((externally_visible)) Px4Lite_Result_t App_CopyEscCalibration(Px4Lite_EscCalStatus_t *out)
+{ (void)out; return PX4LITE_NOT_READY; }
+#endif
+
 /** @brief 未合编Control的专项不得伪造CNS命令执行。 */
 #if defined(HOST_CNS_STUB_Px4Lite_ControlCnsRequest)
 __attribute__((externally_visible)) Px4Lite_Result_t Px4Lite_ControlCnsRequest(Px4Lite_CnsAction_t action,

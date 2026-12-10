@@ -81,6 +81,9 @@ static uint32_t s_estop_sequence; /**< 每次急停更新一次，跨 Control �
 /**< 电压门禁事实；关闭门禁时恒为 0，不承担人工锁职责。 */
 static volatile uint8_t s_power_inhibited = (PX4LITE_CONTROL_POWER_GATE_ENABLE != 0U) ? 1U : 0U;
 static volatile uint8_t s_power_low_voltage;
+static Px4Lite_EscCalStatus_t s_esc_cal;
+static uint32_t s_esc_cal_phase_ms;
+static uint8_t s_esc_cal_signal_off; /**< 校准中止后的禁发脉冲状态。 */
 static Px4Lite_VehicleNavigation_t s_last_attitude_navigation;
 static uint8_t s_last_attitude_valid;
 static uint32_t s_arm_start_ms;
@@ -102,6 +105,12 @@ static const int8_t s_attitude_yaw_mix[PX4LITE_MOTOR_COUNT]   = {1, 1, -1, -1};
 static uint8_t s_auto_logged_start;
 static uint8_t s_output_above_minimum;
 static uint8_t s_output_write_failed;
+
+/** @brief 校准独占输出时继续保持普通控制路径的人工锁。 */
+static uint8_t ControlEscCalActive(void)
+{
+  return (uint8_t)(s_esc_cal.phase >= PX4LITE_ESC_CAL_CHECK_OFF && s_esc_cal.phase <= PX4LITE_ESC_CAL_LOW);
+}
 #if PX4LITE_CONTROL_POWER_GATE_ENABLE
 static uint8_t s_power_observed;
 #endif
@@ -261,9 +270,18 @@ static void Px4Lite_ControlLogOutput(Px4Lite_Result_t result, uint8_t above_mini
 static Px4Lite_Result_t Px4Lite_ControlDisarmLogged(uint32_t now_ms)
 {
   uint8_t i;
-  Px4Lite_Result_t result = Px4Lite_MotorDisarmAll();
+  Px4Lite_Result_t result;
+  uint16_t pulse = PX4LITE_CONTROL_ESC_MIN_PULSE_US;
+  if (s_esc_cal_signal_off) {
+    pulse = 0U;
+    result = PX4LITE_OK;
+    for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) {
+      if (Px4Lite_MotorWritePulseUs(i, 0U) != PX4LITE_OK) { result = PX4LITE_IO_ERROR; }
+    }
+    s_esc_cal.signal_stopped = (uint8_t)(result == PX4LITE_OK);
+  } else { result = Px4Lite_MotorDisarmAll(); }
   if (result == PX4LITE_OK) {
-    for (i = 0U; i < PX4LITE_MOTOR_COUNT; ++i) { s_last_actual_pulse_us[i] = PX4LITE_CONTROL_ESC_MIN_PULSE_US; }
+    for (i = 0U; i < PX4LITE_MOTOR_COUNT; ++i) { s_last_actual_pulse_us[i] = pulse; }
   }
   Px4Lite_ControlLogOutput(result, 0U, now_ms);
   return result;
@@ -765,6 +783,15 @@ static void Px4Lite_ControlApplyAutoThrottle(uint32_t now_ms)
  */
 static void Px4Lite_ControlReset(uint32_t now_ms)
 {
+  if (s_esc_cal.phase == PX4LITE_ESC_CAL_HIGH || s_esc_cal.phase == PX4LITE_ESC_CAL_LOW) {
+    s_esc_cal_signal_off = 1U;
+  }
+  memset(&s_esc_cal, 0, sizeof(s_esc_cal));
+  if (s_esc_cal_signal_off) {
+    s_esc_cal.phase = PX4LITE_ESC_CAL_ABORTED;
+    s_esc_cal.reason = PX4LITE_ESC_CAL_STOP;
+  }
+  s_esc_cal_phase_ms = now_ms;
   ControlCnsCancel(0U);
   ControlRpiFeedbackFinish(0U);
   s_manual_locked = 1U;
@@ -958,8 +985,147 @@ static void Px4Lite_ControlPublishMinimum(uint32_t now_ms)
   uint8_t zero[PX4LITE_MOTOR_COUNT] = {0U};
   uint16_t pulse[PX4LITE_MOTOR_COUNT];
   uint8_t i;
-  for (i = 0U; i < PX4LITE_MOTOR_COUNT; ++i) { pulse[i] = PX4LITE_CONTROL_ESC_MIN_PULSE_US; }
+  for (i = 0U; i < PX4LITE_MOTOR_COUNT; ++i) { pulse[i] = s_esc_cal_signal_off ? 0U : PX4LITE_CONTROL_ESC_MIN_PULSE_US; }
   Px4Lite_ControlPublish(now_ms, zero, zero, pulse, 0U, 0U);
+}
+
+/** @brief 把动力输入缺席与旧样本、故障分开，校准不读取电流值。 */
+static Px4Lite_DrivePowerSample_t ControlEscReadPower(uint32_t now_ms)
+{
+  Px4Lite_DrivePowerSample_t p;
+  Px4Lite_CopyDrivePowerSample(&p);
+  if (Px4Lite_ElapsedMs(now_ms, p.measured_ms) > PX4LITE_BATTERY_MAX_AGE_MS) {
+    p.state = PX4LITE_DRIVE_POWER_UNKNOWN;
+  }
+  return p;
+}
+
+/** @brief 仅在确认硬件写入后发布四路共同脉宽。 */
+static Px4Lite_Result_t ControlEscWrite(uint32_t now_ms, uint16_t us)
+{
+  uint16_t pulse[PX4LITE_MOTOR_COUNT];
+  uint8_t zero[PX4LITE_MOTOR_COUNT] = {0U};
+  uint8_t out[PX4LITE_MOTOR_COUNT];
+  Px4Lite_Result_t result;
+  unsigned int i;
+
+  for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) {
+    pulse[i] = us;
+    out[i] = (us == PX4LITE_CONTROL_ESC_MAX_PULSE_US) ? 100U : 0U;
+  }
+  result = Px4Lite_ControlWriteAll(pulse);
+  if (result == PX4LITE_OK) {
+    s_esc_cal.output_us = us;
+    Px4Lite_ControlPublish(now_ms, out, zero, pulse, 0U, 0U);
+  } else { s_esc_cal.output_us = 0U; }
+  return result;
+}
+
+/** @brief 中止后保留锁定，撤收失败交给正常锁定路径继续尝试。 */
+static void ControlEscStop(uint32_t now_ms, Px4Lite_EscCalReason_t reason)
+{
+  if (s_esc_cal.phase == PX4LITE_ESC_CAL_HIGH || s_esc_cal.phase == PX4LITE_ESC_CAL_LOW) {
+    /* 直接转到最小脉宽可能确认电调当前编程项，先停止信号。 */
+    s_esc_cal_signal_off = 1U;
+  }
+  s_esc_cal.phase = PX4LITE_ESC_CAL_ABORTED;
+  s_esc_cal.reason = reason;
+  s_esc_cal_phase_ms = now_ms;
+  s_manual_locked = 1U;
+  s_esc_armed = 0U;
+  s_esc_cal.output_us = 0U;
+  if (Px4Lite_ControlDisarmLogged(now_ms) == PX4LITE_OK) {
+    s_esc_cal.output_us = s_esc_cal_signal_off ? 0U : PX4LITE_CONTROL_ESC_MIN_PULSE_US;
+    Px4Lite_ControlPublishMinimum(now_ms);
+  } else { s_esc_cal.reason = PX4LITE_ESC_CAL_PWM_ERROR; }
+}
+
+/** @brief 电调手动流程由 Control 周期独占推进，切换低端由操作者发起。 */
+static void ControlEscRun(uint32_t now_ms)
+{
+  Px4Lite_DrivePowerSample_t p = ControlEscReadPower(now_ms);
+  uint32_t elapsed = Px4Lite_ElapsedMs(now_ms, s_esc_cal_phase_ms);
+
+  if (s_esc_cal.phase == PX4LITE_ESC_CAL_CHECK_OFF) {
+    /* 等待按键请求之后新测的动力断开事实，旧 0A 或历史缺席不能授权。 */
+    if (elapsed >= PX4LITE_ESC_CAL_OFF_CHECK_MS) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_POWER_UNKNOWN); return; }
+    if (p.state == PX4LITE_DRIVE_POWER_UNKNOWN || (int32_t)(p.measured_ms-s_esc_cal_phase_ms) <= 0) { return; }
+    if (p.state == PX4LITE_DRIVE_POWER_ON) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_POWER_ON); return; }
+    if (p.state == PX4LITE_DRIVE_POWER_FAULT) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_POWER_FAULT); return; }
+    if (p.state != PX4LITE_DRIVE_POWER_OFF) { return; }
+#if PX4LITE_CONTROL_POWER_GATE_ENABLE
+    if (!s_power_inhibited) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_POWER_ON); return; }
+#endif
+    s_esc_cal.phase = PX4LITE_ESC_CAL_HIGH;
+    if (ControlEscWrite(now_ms, PX4LITE_CONTROL_ESC_MAX_PULSE_US) != PX4LITE_OK) {
+      ControlEscStop(now_ms, PX4LITE_ESC_CAL_PWM_ERROR); return;
+    }
+    s_esc_cal_phase_ms = now_ms;
+    return;
+  }
+
+  if (p.state == PX4LITE_DRIVE_POWER_ON && p.voltage_mv >= PX4LITE_CONTROL_POWER_RECOVER_MV &&
+      p.voltage_mv <= PX4LITE_CONTROL_POWER_MAX_MV && !s_power_inhibited) { s_esc_cal.power_seen = 1U; }
+  if (s_esc_cal.phase == PX4LITE_ESC_CAL_HIGH) {
+    if (p.state == PX4LITE_DRIVE_POWER_UNKNOWN || p.state == PX4LITE_DRIVE_POWER_FAULT ||
+        (p.state == PX4LITE_DRIVE_POWER_ON && (s_power_inhibited || p.voltage_mv < PX4LITE_CONTROL_POWER_CUTOFF_MV ||
+                                               p.voltage_mv > PX4LITE_CONTROL_POWER_MAX_MV)) ||
+        (s_esc_cal.power_seen && p.state != PX4LITE_DRIVE_POWER_ON)) {
+      ControlEscStop(now_ms, PX4LITE_ESC_CAL_POWER_FAULT);
+    } else if (elapsed >= PX4LITE_ESC_CAL_HIGH_MAX_MS) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_TIMEOUT); }
+  } else if (elapsed >= PX4LITE_ESC_CAL_LOW_MAX_MS) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_TIMEOUT); }
+}
+
+/** @brief 校准动作与控制周期串行。低端和撤收立即尝试写硬件，不等显示刷新。 */
+Px4Lite_Result_t Px4Lite_ControlEscCalibrate(Px4Lite_EscCalAction_t action)
+{
+  Px4Lite_Result_t result = PX4LITE_NOT_READY;
+  uint32_t now;
+  vTaskSuspendAll();
+  now = Px4Lite_PlatformGetMs();
+  if (action == PX4LITE_ESC_CANCEL) {
+    if (ControlEscCalActive()) { ControlEscStop(now, PX4LITE_ESC_CAL_STOP); }
+    result = (s_esc_cal.reason == PX4LITE_ESC_CAL_PWM_ERROR && s_output_write_failed) ? PX4LITE_IO_ERROR : PX4LITE_OK;
+  } else if (s_control_initialized != 0U && s_manual_locked && !s_estop_latched && !s_config_maintenance && !s_esc_cal_signal_off &&
+             !Px4Lite_ButtonPressed(PX4LITE_BUTTON_KEY1)) {
+    if (action == PX4LITE_ESC_HIGH && !ControlEscCalActive() && !s_output_above_minimum && !s_output_write_failed &&
+        s_auto_profile == PX4LITE_CONTROL_AUTO_NONE && s_cns.phase == CONTROL_CNS_NONE) {
+      memset(&s_esc_cal, 0, sizeof(s_esc_cal));
+      s_esc_cal.phase = PX4LITE_ESC_CAL_CHECK_OFF;
+      s_esc_cal.output_us = PX4LITE_CONTROL_ESC_MIN_PULSE_US;
+      s_esc_cal_phase_ms = now;
+      result = PX4LITE_OK;
+    } else if (action == PX4LITE_ESC_LOW && s_esc_cal.phase == PX4LITE_ESC_CAL_HIGH) {
+      result = ControlEscWrite(now, PX4LITE_CONTROL_ESC_MIN_PULSE_US);
+      if (result == PX4LITE_OK) {
+        s_esc_cal.phase = PX4LITE_ESC_CAL_LOW;
+        s_esc_cal_phase_ms = now;
+      } else { ControlEscStop(now, PX4LITE_ESC_CAL_PWM_ERROR); }
+    } else if (action == PX4LITE_ESC_FINISH && s_esc_cal.phase == PX4LITE_ESC_CAL_LOW && s_esc_cal.power_seen &&
+               ControlEscReadPower(now).state == PX4LITE_DRIVE_POWER_OFF) {
+      s_esc_cal.phase = PX4LITE_ESC_CAL_FINISHED;
+      s_esc_cal_phase_ms = now;
+      result = PX4LITE_OK;
+    }
+  }
+  (void)xTaskResumeAll();
+  return result;
+}
+
+/** @brief 复制状态，不把发出脉宽当作电调已存储端点。 */
+Px4Lite_Result_t Px4Lite_ControlCopyEscCalibration(Px4Lite_EscCalStatus_t *out)
+{
+  uint32_t now;
+  if (out == 0) { return PX4LITE_INVALID_PARAM; }
+  vTaskSuspendAll();
+  now = Px4Lite_PlatformGetMs();
+  *out = s_esc_cal;
+  out->elapsed_ms = Px4Lite_ElapsedMs(now, s_esc_cal_phase_ms);
+  out->min_us = PX4LITE_CONTROL_ESC_MIN_PULSE_US;
+  out->max_us = PX4LITE_CONTROL_ESC_MAX_PULSE_US;
+  out->power_off = (uint8_t)(ControlEscReadPower(now).state == PX4LITE_DRIVE_POWER_OFF);
+  (void)xTaskResumeAll();
+  return PX4LITE_OK;
 }
 
 /**
@@ -981,12 +1147,13 @@ static Px4Lite_Result_t Px4Lite_ControlSetMotorLockedImpl(uint8_t locked, const 
   Px4Lite_ControlRefreshPowerGate(now_ms);
   ControlCnsCancel(0U);
   if (locked == 0U) {
-    if ((s_config_maintenance != 0U) || (s_power_inhibited != 0U) ||
+    if (ControlEscCalActive() || s_esc_cal_signal_off || (s_config_maintenance != 0U) || (s_power_inhibited != 0U) ||
         (Px4Lite_ButtonPressed(PX4LITE_BUTTON_KEY1) != 0U)) {
       (void)xTaskResumeAll(); return PX4LITE_NOT_READY;
     }
     if (s_manual_locked == 0U) { (void)xTaskResumeAll(); return PX4LITE_OK; }
   }
+  if (locked != 0U && ControlEscCalActive()) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_STOP); }
   changed = (s_manual_locked != locked) ? 1U : 0U;
   ControlRpiFeedbackFinish(0U);
   /* 撤收失败也先保持人工锁；只有最小脉宽写入成功才能转为解锁。 */
@@ -1079,6 +1246,7 @@ static Px4Lite_Result_t Px4Lite_ControlCommitMotorTargets(const uint8_t percent[
   vTaskSuspendAll();
   now_ms = Px4Lite_PlatformGetMs();
   Px4Lite_ControlRefreshPowerGate(now_ms);
+  if (ControlEscCalActive()) { (void)xTaskResumeAll(); return PX4LITE_BUSY; }
   if ((nonzero != 0U) && (Px4Lite_ControlRejectNonzero(now_ms) != 0U)) {
     (void)xTaskResumeAll();
     return PX4LITE_NOT_READY;
@@ -1141,6 +1309,7 @@ Px4Lite_Result_t Px4Lite_ControlSetMotorPulses(const uint16_t pulse[PX4LITE_MOTO
 static Px4Lite_Result_t Px4Lite_ControlSetMotorThrottlePercentImpl(uint8_t motor_index, uint8_t throttle_percent)
 {
   if (motor_index >= PX4LITE_MOTOR_COUNT) { return PX4LITE_INVALID_PARAM; }
+  if (ControlEscCalActive()) { return PX4LITE_BUSY; }
   if (throttle_percent > 100U) { throttle_percent = 100U; }
   /* 拒绝先于目标和自动过程变更；非零普通命令不能解除人工锁或急停。 */
   if ((throttle_percent != 0U) && (Px4Lite_ControlRejectNonzero(Px4Lite_PlatformGetMs()) != 0U)) { return PX4LITE_NOT_READY; }
@@ -1165,6 +1334,7 @@ static Px4Lite_Result_t Px4Lite_ControlSetMotorThrottlePercentImpl(uint8_t motor
 static Px4Lite_Result_t Px4Lite_ControlSetMotorPulseUsImpl(uint8_t motor_index, uint16_t pulse_us)
 {
   if (motor_index >= PX4LITE_MOTOR_COUNT) { return PX4LITE_INVALID_PARAM; }
+  if (ControlEscCalActive()) { return PX4LITE_BUSY; }
   if ((pulse_us < PX4LITE_CONTROL_ESC_MIN_PULSE_US) ||
       (pulse_us > PX4LITE_CONTROL_ESC_MAX_PULSE_US)) { return PX4LITE_INVALID_PARAM; }
   /* 与百分比入口同口径：闭锁和一键降落期间只接受最小脉宽。 */
@@ -1261,6 +1431,7 @@ static Px4Lite_Result_t ControlApplyOutputConfig(const Px4Lite_ControlMode_t *mo
   }
 
   vTaskSuspendAll();
+  if (ControlEscCalActive()) { (void)xTaskResumeAll(); return PX4LITE_BUSY; }
   mode_changed = (mode != 0 && *mode != s_control_mode) ? 1U : 0U;
   attitude_changed = (target_deg100 != 0 &&
       (target_deg100[0] != s_target_roll_deg100 || target_deg100[1] != s_target_pitch_deg100 ||
@@ -1331,6 +1502,7 @@ static Px4Lite_Result_t Px4Lite_ControlEmergencyStopImpl(uint32_t now_ms)
   ControlRpiFeedbackFinish(0U);
   Px4Lite_ControlLog(PX4LITE_LOGMSG_ESTOP, now_ms);
   s_estop_sequence++;
+  if (ControlEscCalActive()) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_STOP); }
   s_manual_locked = 1U;
   s_estop_latched  = 1U;
   s_esc_armed      = 0U;
@@ -1498,9 +1670,13 @@ Px4Lite_Result_t Px4Lite_ControlCnsRequest(Px4Lite_CnsAction_t action, uint8_t m
   if (action == PX4LITE_CNS_EMERGENCY_STOP) {
     result = Px4Lite_ControlEmergencyStopImpl(now_ms);
     Px4Lite_StartupToneCnsCancel(1U);
+  } else if ((ControlEscCalActive() || s_esc_cal_signal_off) && action != PX4LITE_CNS_DISARM) {
+    *reason = 2U;
+    result = PX4LITE_BUSY;
   } else if (!s_control_initialized) {
     *reason = 4U; result = PX4LITE_NOT_READY;
-  } else if (action != PX4LITE_CNS_ARM && s_manual_locked) {
+  } else if (action != PX4LITE_CNS_ARM && s_manual_locked &&
+             !(action == PX4LITE_CNS_DISARM && ControlEscCalActive())) {
     *reason = 1U; result = PX4LITE_NOT_READY;
   } else if (action == PX4LITE_CNS_DISARM) {
     result = Px4Lite_ControlSetMotorLocked(1U);
@@ -1586,6 +1762,7 @@ static void Px4Lite_ControlRunCycle(uint32_t now_ms)
   Px4Lite_Result_t result;
 
   if ((s_last_run_valid != 0U) && (Px4Lite_ElapsedMs(now_ms, s_last_run_ms) > PX4LITE_CONTROL_FAILSAFE_TIMEOUT_MS)) {
+    if (ControlEscCalActive()) { ControlEscStop(now_ms, PX4LITE_ESC_CAL_TIMEOUT); }
     ControlCnsCancel(0U);
     Px4Lite_ControlLog(PX4LITE_LOGMSG_CONTROL_TIMEOUT, now_ms);
     s_manual_locked = 1U;
@@ -1601,6 +1778,19 @@ static void Px4Lite_ControlRunCycle(uint32_t now_ms)
 
   if (Px4Lite_ControlPressEdge(PX4LITE_BUTTON_KEY1) != 0U) {
     (void)Px4Lite_ControlEmergencyStopImpl(now_ms);
+  }
+  if (ControlEscCalActive()) {
+    ControlEscRun(now_ms);
+    return;
+  }
+  if (s_esc_cal_signal_off) {
+    const Px4Lite_DrivePowerSample_t p = ControlEscReadPower(now_ms);
+    if (p.state != PX4LITE_DRIVE_POWER_OFF || (int32_t)(p.measured_ms-s_esc_cal_phase_ms) <= 0) {
+      if (Px4Lite_ControlDisarmLogged(now_ms) == PX4LITE_OK) { Px4Lite_ControlPublishMinimum(now_ms); }
+      return;
+    }
+    s_esc_cal_signal_off = 0U;
+    s_esc_cal.signal_stopped = 0U;
   }
 
   ControlCnsService(now_ms);
@@ -1861,7 +2051,7 @@ Px4Lite_Result_t Px4Lite_ControlBeginConfigMaintenance(void)
   uint8_t safe;
   uint32_t now;
   vTaskSuspendAll(); now=Px4Lite_PlatformGetMs();
-  safe=(!s_config_maintenance && Px4Lite_ControlConfigOutputsStopped())?1U:0U;
+  safe=(!ControlEscCalActive() && !s_esc_cal_signal_off && !s_config_maintenance && Px4Lite_ControlConfigOutputsStopped())?1U:0U;
   if(safe) { ControlCnsCancel(0U); s_config_maintenance=1U; s_esc_armed=0U; s_arm_start_ms=now; Px4Lite_ControlClearTargets(); }
   (void)xTaskResumeAll(); return safe?PX4LITE_OK:PX4LITE_NOT_READY;
 }
@@ -1880,6 +2070,10 @@ void Px4Lite_ControlEndConfigMaintenance(void)
   s_arm_start_ms=Px4Lite_PlatformGetMs(); s_config_maintenance=0U; (void)xTaskResumeAll();
 }
 #else
+Px4Lite_Result_t Px4Lite_ControlEscCalibrate(Px4Lite_EscCalAction_t action)
+{ (void)action; return PX4LITE_NOT_READY; }
+Px4Lite_Result_t Px4Lite_ControlCopyEscCalibration(Px4Lite_EscCalStatus_t *out)
+{ (void)out; return PX4LITE_NOT_READY; }
 /** @brief Control 关闭时不接受 CNS 请求，也不伪造解锁状态。 */
 Px4Lite_Result_t Px4Lite_ControlCnsRequest(Px4Lite_CnsAction_t action, uint8_t motor_index,
                                          uint16_t pulse_us, uint8_t *reason, uint32_t *token)
