@@ -21,6 +21,8 @@ void vTaskDelete(TaskHandle_t task);
 BaseType_t xTaskCreate(void (*fn)(void *), const char *name, uint16_t words, void *arg, UBaseType_t priority, TaskHandle_t *task);
 size_t xPortGetFreeHeapSize(void);
 #include "debug_config.h"
+#undef DEBUG_GNSS_LINK_MONITOR_ENABLE
+#define DEBUG_GNSS_LINK_MONITOR_ENABLE 0U
 #undef DEBUG_GNSS_MONITOR_ENABLE
 #undef DEBUG_IMU_MONITOR_ENABLE
 #undef DEBUG_BARO_MONITOR_ENABLE

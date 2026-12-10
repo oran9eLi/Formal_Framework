@@ -1526,8 +1526,7 @@ Display_HmiPage_t Display_GetCurrentHmiPage(void)
 }
 
 /*
- * 是否有待处理的整页静态重绘(切页触发)，供显示任务在 200ms 常规节拍之外
- * 立即触发一次刷新，缩短切页响应延迟。
+ * 显示任务在每次刷新后查询是否需要缩短下次等待，直至本次布局和脏区绘制完成。
  */
 uint8_t Display_HasPendingRedraw(void)
 {

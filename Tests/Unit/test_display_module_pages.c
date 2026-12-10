@@ -23,7 +23,20 @@ static Px4Lite_RemoteNodeStatus_t s_framework_peer;
 static Px4Lite_ModuleStatus_t s_framework_status;
 static Px4Lite_SensorGnss_t s_framework_gnss;
 static Px4Lite_SensorImu_t s_framework_imu;
+static Px4Lite_AttitudeStatus_t s_bias_status;
+static unsigned s_bias_calls;
+static Px4Lite_AttitudeAction_t s_last_bias_action;
+static Px4Lite_ImuLabView_t s_framework_imu_lab;
+static Px4Lite_ImuLabRequest_t s_imu_request;
+static uint8_t s_imu_read_group;
+static unsigned s_imu_requests;
+static unsigned s_imu_record_reads;
+static int s_imu_bad_record = -1;
 static Px4Lite_LabSnapshot_t s_framework_lab;
+static unsigned s_lab_requests;
+static Px4Lite_LabOperation_t s_last_operation;
+static Px4Lite_LabRequest_t s_last_lab_request;
+static Px4Lite_Result_t s_lab_rc = PX4LITE_OK;
 static unsigned s_page_requests;
 
 const lv_font_t display_lvgl_numeric_16 = {0};
@@ -41,10 +54,46 @@ Px4Lite_Result_t Px4Lite_CopyGnss(Px4Lite_SensorGnss_t *out)
 { *out = s_framework_gnss; return PX4LITE_OK; }
 Px4Lite_Result_t Px4Lite_CopyImuLatest(Px4Lite_SensorImu_t *out)
 { *out = s_framework_imu; return PX4LITE_OK; }
+/** @brief 提供教学组快照并验证最后一列积分视图未越界复制。 */
+Px4Lite_Result_t Px4Lite_CopyImuLab(uint8_t group, Px4Lite_ImuLabView_t *out, uint32_t now_ms)
+{
+  assert(group < IMULAB_GROUPS && now_ms == s_last_tick_ms);
+  s_imu_read_group = group;
+  *out = s_framework_imu_lab;
+  return PX4LITE_OK;
+}
+/** @brief 仅记录请求，不在主机显示替身中模拟估计器运算。 */
+Px4Lite_Result_t Px4Lite_RequestImuLab(const Px4Lite_ImuLabRequest_t *request)
+{
+  s_imu_request = *request;
+  s_imu_requests++;
+  return PX4LITE_OK;
+}
+/** @brief 按索引合成历史帧，校验 UI 一次最多复制当前页五条，不用实时帧替换历史。 */
+Px4Lite_Result_t Px4Lite_CopyImuRecord(uint8_t index, Px4Lite_ImuLabFrame_t *out)
+{
+  assert(index < s_framework_imu_lab.record_count && index < IMULAB_RECORD_CAPACITY);
+  ++s_imu_record_reads;
+  if (index == s_imu_bad_record) { return PX4LITE_NOT_READY; }
+  memset(out, 0, sizeof(*out));
+  out->valid = 1U;
+  out->sequence = 1000U + index;
+  out->sample_ms = 1234567000U + index;
+  out->temp_cdeg = 2350;
+  out->bias_mode = PX4LITE_BIAS_MANUAL;
+  out->bias_valid = 1U;
+  out->accel[0] = (float)index + 12.0f;
+  out->gyro[0] = (float)index + 0.125f;
+  out->fusion[1] = (float)index + 10.5f;
+  return PX4LITE_OK;
+}
 Px4Lite_Result_t Px4Lite_CopyMotor(Px4Lite_MotorOutputs_t *out)
 { memset(out, 0, sizeof(*out)); return PX4LITE_NOT_READY; }
 Px4Lite_Result_t Px4Lite_CopyAttitudeStatus(Px4Lite_AttitudeStatus_t *out)
-{ memset(out, 0, sizeof(*out)); return PX4LITE_NOT_READY; }
+{ *out = s_bias_status; return PX4LITE_OK; }
+/** @brief 只记录由显示层准入的动作，不替估计器提交操作或提前切换模式。 */
+Display_Result_t Display_RequestAttitudeAction(Px4Lite_AttitudeAction_t action)
+{ ++s_bias_calls; s_last_bias_action = action; return DISPLAY_OK; }
 Px4Lite_Result_t Px4Lite_CopyBaro(Px4Lite_SensorBaro_t *out)
 { memset(out, 0, sizeof(*out)); return PX4LITE_NOT_READY; }
 Px4Lite_Result_t Px4Lite_CopyBattery2(Px4Lite_BatteryStatus_t *out)
@@ -59,6 +108,9 @@ Px4Lite_Result_t Px4Lite_CaptureCopyStatus(Px4Lite_CaptureStatus_t *out)
 Px4Lite_Result_t Px4Lite_CopySelectedRemoteStatus(Px4Lite_RemoteNodeStatus_t *out, uint32_t now_ms)
 { (void)now_ms; *out = s_framework_peer; return out->node_id ? PX4LITE_OK : PX4LITE_NOT_READY; }
 void Px4Lite_LoraLabCopy(Px4Lite_LabSnapshot_t *out) { *out = s_framework_lab; }
+/** @brief 仅记录真正通过显示层发送条件的请求。 */
+Px4Lite_Result_t Px4Lite_LoraLabRequest(const Px4Lite_LabRequest_t *request)
+{ s_lab_requests++; s_last_operation = request->operation; s_last_lab_request = *request; return s_lab_rc; }
 uint8_t Px4Lite_IdentityGetNodeId(void) { return 1U; }
 void Px4Lite_IdentityFormatVendorProductId(char *out, uint8_t capacity)
 { (void)snprintf(out, capacity, "DCDW-001"); }
@@ -71,8 +123,9 @@ const lv_font_t *Display_LvglNumericFont(const lv_font_t *font) { return font; }
 void lv_label_set_text_static(lv_obj_t *obj, const char *text) { s_text[obj - s_objects] = text; }
 char *lv_label_get_text(const lv_obj_t *obj)
 { const char *text = s_text[obj - s_objects]; return (char *)(text ? text : ""); }
-void lv_obj_set_pos(lv_obj_t *obj, lv_coord_t x, lv_coord_t y) { (void)obj; (void)x; (void)y; }
-void lv_obj_set_size(lv_obj_t *obj, lv_coord_t w, lv_coord_t h) { (void)obj; (void)w; (void)h; }
+void lv_obj_set_pos(lv_obj_t *obj, lv_coord_t x, lv_coord_t y) { obj->coords.x1=x; obj->coords.y1=y; }
+void lv_obj_set_size(lv_obj_t *obj, lv_coord_t w, lv_coord_t h)
+{ obj->coords.x2=obj->coords.x1+w-1; obj->coords.y2=obj->coords.y1+h-1; }
 void lv_obj_set_height(lv_obj_t *obj, lv_coord_t h) { (void)obj; (void)h; }
 void lv_label_set_long_mode(lv_obj_t *obj, lv_label_long_mode_t mode) { (void)obj; (void)mode; }
 lv_label_long_mode_t lv_label_get_long_mode(const lv_obj_t *obj) { (void)obj; return LV_LABEL_LONG_CLIP; }
@@ -84,8 +137,8 @@ void lv_obj_set_style_bg_color(lv_obj_t *obj, lv_color_t color, lv_style_selecto
 { (void)obj; (void)color; (void)selector; }
 void lv_obj_add_flag(lv_obj_t *obj, lv_obj_flag_t flag) { obj->flags |= flag; }
 void lv_obj_clear_flag(lv_obj_t *obj, lv_obj_flag_t flag) { obj->flags &= ~flag; }
-void lv_obj_add_state(lv_obj_t *obj, lv_state_t state) { (void)obj; (void)state; }
-void lv_obj_clear_state(lv_obj_t *obj, lv_state_t state) { (void)obj; (void)state; }
+void lv_obj_add_state(lv_obj_t *obj, lv_state_t state) { obj->state |= state; }
+void lv_obj_clear_state(lv_obj_t *obj, lv_state_t state) { obj->state &= ~state; }
 lv_indev_t *lv_indev_get_next(lv_indev_t *indev) { (void)indev; return NULL; }
 void lv_indev_reset(lv_indev_t *indev, lv_obj_t *obj) { (void)indev; (void)obj; }
 void lv_indev_wait_release(lv_indev_t *indev) { (void)indev; }
@@ -450,6 +503,8 @@ static void TestLoraControls(void)
   assert(s_buttons[3].argument == PX4LITE_LAB_SEND);
   assert(s_buttons[4].argument == PX4LITE_LAB_START);
   assert(s_buttons[5].argument == PX4LITE_LAB_STOP);
+  assert(s_buttons[6].action == UI_ACTION_RADIO_VIEW && s_buttons[6].argument == UI_RADIO_RUN);
+  AssertLabelContains(s_buttons[6].label, "Lab >");
 
   s_comm_view = UI_COMM_CONFIG;
   BindPool();
@@ -459,6 +514,58 @@ static void TestLoraControls(void)
   assert(s_buttons[2].argument == PX4LITE_LAB_SAVE_NODE);
   assert(s_buttons[3].argument == PX4LITE_LAB_APPLY_CHANNEL);
   assert(s_buttons[4].argument == PX4LITE_LAB_RESTORE);
+}
+
+/** @brief 首次进入即拦截超限功率，读回变化原位更新，配置页复用同一批控件。 */
+static void TestLoraPowerWarning(void)
+{
+  Px4Lite_LoRaConfig_t *radio = &s_framework_lab.radio;
+  unsigned i;
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_HIDDEN) == DISPLAY_OK);
+  s_comm_view = UI_COMM_EXPERIMENT;
+  BindPool();
+  radio->channel_known = 1U;
+  radio->tx_power_dbm = 30U;
+  Display_LvglLayoutComm();
+  AssertLabelContains(s_row_labels[4], "TX BLOCKED (30 dBm)");
+  AssertLabelContains(s_row_labels[4], "Please set TX power to 21 dBm or less.");
+  for (i = 0U; i < 6U; ++i) {
+    assert(!!(s_buttons[i].obj->state & LV_STATE_DISABLED) == (i == 3U || i == 4U));
+  }
+  UiLabRequest(PX4LITE_LAB_SEND); UiLabRequest(PX4LITE_LAB_START);
+  assert(!s_lab_requests);
+  UiLabRequest(PX4LITE_LAB_STOP);
+  assert(s_lab_requests == 1U && s_last_operation == PX4LITE_LAB_STOP);
+  radio->tx_power_dbm = 24U;
+  s_framework_lab.result = PX4LITE_LAB_POWER_LIMIT;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_page_info, "TX blocked");
+  AssertLabelContains(s_row_labels[4], "24 dBm");
+  AssertLabelContains(s_row_labels[2], "Queued(lab)");
+  AssertLabelContains(s_row_labels[3], "RX(session)");
+  radio->channel_known = 0U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_row_labels[4], "Waiting for a valid power reading");
+  assert(!strstr(lv_label_get_text(s_row_labels[4]), "24 dBm"));
+  UiLabRequest(PX4LITE_LAB_START);
+  assert(s_lab_requests == 1U);
+  radio->tx_power_dbm = 21U;
+  radio->channel_known = 1U;
+  s_framework_lab.result = PX4LITE_LAB_STOPPED;
+  Display_LvglUpdateComm();
+  assert(!lv_label_get_text(s_row_labels[4])[0]);
+  assert(!((s_buttons[3].obj->state | s_buttons[4].obj->state) & LV_STATE_DISABLED));
+  UiLabRequest(PX4LITE_LAB_SEND); UiLabRequest(PX4LITE_LAB_START);
+  assert(s_lab_requests == 3U && s_last_operation == PX4LITE_LAB_START);
+  radio->tx_power_dbm = 27U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_row_labels[4], "27 dBm");
+  s_comm_view = UI_COMM_CONFIG;
+  s_button_used = s_label_used = 0U;
+  Display_LvglLayoutComm();
+  Display_LvglUpdateComm();
+  assert(!strstr(lv_label_get_text(s_row_labels[4]), "TX BLOCKED"));
+  for (i = 0U; i < s_button_used; ++i) { assert(!(s_buttons[i].obj->state & LV_STATE_DISABLED)); }
 }
 
 /** @brief 显示不匹配的实际配置；读回失效时移除旧值并显示重试原因。 */
@@ -501,6 +608,187 @@ static void TestLoraConfigReadback(void)
   AssertLabelContains(s_row_labels[4], "N/A");
   assert(strcmp(lv_label_get_text(s_row_labels[5]), "") == 0);
   assert(strcmp(lv_label_get_text(s_row_labels[6]), "") == 0);
+}
+
+/** @brief 按当前可见动作检索，不依赖三枚可选页头按钮的实际数量。 */
+static UiButton_t *RadioButton(UiAction_t action, uint16_t argument)
+{
+  unsigned i;
+  for (i = UI_NAV_COUNT; i < s_button_used; ++i) {
+    if (s_buttons[i].action == action && s_buttons[i].argument == argument) {
+      assert(!(s_buttons[i].obj->flags & LV_OBJ_FLAG_HIDDEN));
+      return &s_buttons[i];
+    }
+  }
+  assert(0);
+  return NULL;
+}
+
+/** @brief 运行真实布局阶段，验证复用池、告警行及按钮几何，不把主导航当成专项控件。 */
+static void RadioLayout(void)
+{
+  unsigned i, j;
+  CompleteLayout();
+  /* 6 个常驻导航、2 个页头按钮、可选 Inspect，加上七个通信控件。 */
+  assert(s_button_used == UI_NAV_COUNT + 2U + !!PX4LITE_ENABLE_LOCAL_CAPTURE + 7U);
+  assert(s_button_used <= UI_BUTTON_COUNT && s_label_used <= UI_LABEL_COUNT);
+  assert(s_row_labels[UI_ALARM_SUMMARY_ROW] && s_row_labels[UI_ALARM_SUMMARY_ROW + 1U]);
+  for (i = UI_NAV_COUNT; i < s_button_used; i++) {
+    const lv_area_t *r = &s_buttons[i].obj->coords;
+    if (r->y1 < 62) { continue; }
+    assert(r->x1 >= 8 && r->x2 < 792 && r->y2 < 334 && r->y2 - r->y1 >= 39);
+    for (j = UI_NAV_COUNT; j < i; j++) {
+      const lv_area_t *p = &s_buttons[j].obj->coords;
+      assert(r->x1 > p->x2 || r->x2 < p->x1 || r->y1 > p->y2 || r->y2 < p->y1);
+    }
+    for (j = 0U; j < s_label_used; ++j) {
+      const lv_area_t *p = &s_labels[j]->coords;
+      assert(r->x1 > p->x2 || r->x2 < p->x1 || r->y1 > p->y2 || r->y2 < p->y1);
+    }
+  }
+}
+
+/** @brief 触发生产专项分发函数，包括切页及只标脏的增量内容更新。 */
+static void RadioClick(UiAction_t action, uint16_t argument)
+{
+  UiRadioClick(RadioButton(action, argument));
+  if (s_layout_requested) { RadioLayout(); }
+  else { Display_LvglUpdateComm(); }
+}
+
+/** @brief 核验草稿、真实读回、待校验和控制事件之间没有隐式发送或恢复。 */
+static void TestRadioExperiment(void)
+{
+  Px4Lite_LoRaConfig_t *radio = &s_framework_lab.radio;
+  Px4Lite_LabTest_t *test = &s_framework_lab.test;
+  unsigned submitted;
+  memset(&s_framework_lab, 0, sizeof(s_framework_lab));
+  s_lab_requests = 0U;
+  s_comm_view = UI_COMM_EXPERIMENT;
+  s_framework_display.disabled_mask = 0U;
+  ApplyDisplay();
+  BindPool();
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_HIDDEN) == DISPLAY_OK);
+  RadioLayout();
+  RadioClick(UI_ACTION_RADIO_VIEW, UI_RADIO_RUN);
+  AssertLabelContains(s_page_info, "Normal");
+  AssertLabelContains(s_row_labels[0], "A (1)");
+  AssertLabelContains(s_row_labels[0], "96 B   /   2 s   /   100");
+  AssertLabelContains(s_row_labels[4], "Waiting for a valid power");
+  assert(RadioButton(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START)->obj->state & LV_STATE_DISABLED);
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
+  RadioClick(UI_ACTION_RADIO_VIEW, UI_RADIO_SETUP);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET)->label, "B (2)");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT)->label, "Count: 10");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT)->label, "Count: 50");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET)->label, "Broadcast FFFF");
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT)->label, "Continuous");
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE)->label, "LBT");
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->label, "128 B");
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL)->label, "5 s");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL)->label, "1 s");
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->label, "32 B");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->label, "64 B");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL);
+  assert(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->obj->state & LV_STATE_DISABLED);
+  assert(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL)->obj->state & LV_STATE_DISABLED);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE)->label, "Air 4.8");
+  AssertLabelContains(s_row_labels[5], "96 B and 2 s");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE)->label, "Packet 64");
+  RadioClick(UI_ACTION_RADIO_VIEW, UI_RADIO_RUN);
+  assert(!s_lab_requests);
+  radio->channel_known = 1U; radio->channel = 29U; radio->tx_power_dbm = 21U;
+  radio->air_bps = 9600U; radio->packet_bytes = 240U;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_APPLY);
+  assert(s_lab_requests == 1U && s_last_operation == PX4LITE_LAB_TEST_APPLY);
+  assert(s_last_lab_request.profile == PX4LITE_LAB_PACKET_64 && !s_last_lab_request.channel);
+  AssertLabelContains(s_row_labels[2], "N/A");
+  test->mode = PX4LITE_LAB_MODE_TEST; test->configuring = 1U;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
+  AssertLabelContains(s_page_info, "Verifying");
+  assert(s_lab_requests == 1U);
+  test->configuring = 0U; test->verified = 1U; test->profile = PX4LITE_LAB_PACKET_64;
+  radio->fixed_verified = radio->fixed_transmission = 1U;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
+  assert(s_lab_requests == 1U);
+  radio->test_profile = test->profile; radio->packet_bytes = 64U;
+  radio->tx_power_dbm = 24U;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
+  AssertLabelContains(s_row_labels[1], "24 dBm");
+  AssertLabelContains(s_row_labels[4], "TX blocked");
+  radio->tx_power_dbm = 21U; radio->channel = 28U;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
+  AssertLabelContains(s_row_labels[4], "classroom channel");
+  assert(s_lab_requests == 1U);
+  radio->channel = 29U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_row_labels[1], "CH 29");
+  AssertLabelContains(s_row_labels[1], "Packet 64 B");
+  assert(!(RadioButton(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START)->obj->state & LV_STATE_DISABLED));
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
+  assert(s_lab_requests == 2U && s_last_operation == PX4LITE_LAB_TEST_START);
+  assert(s_last_lab_request.target == 0xFFFFU && s_last_lab_request.count == 0U && !s_last_lab_request.channel);
+  assert(s_last_lab_request.interval_ms == 2000U && s_last_lab_request.length == 96U);
+  test->running = 1U; test->round_id = 7U; test->queued = 5U; test->errors = 1U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_row_labels[3], "Round 7   /   Queued 5   /   Errors 1");
+  assert(RadioButton(UI_ACTION_RADIO_VIEW, UI_RADIO_SETUP)->obj->state & LV_STATE_DISABLED);
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_STOP);
+  assert(s_last_operation == PX4LITE_LAB_TEST_STOP);
+  test->running = 0U; test->draining = 1U;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_SILENT);
+  assert(s_last_operation == PX4LITE_LAB_SILENT);
+  test->draining = 0U; test->mode = PX4LITE_LAB_MODE_SILENT; test->verified = 0U;
+  submitted = s_lab_requests;
+  RadioClick(UI_ACTION_RADIO_VIEW, UI_RADIO_CLOSED);
+  AssertLabelContains(s_row_labels[4], "Silent");
+  UiLabRequest(PX4LITE_LAB_START);
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_DATA) == DISPLAY_OK);
+  CompleteLayout();
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_HIDDEN) == DISPLAY_OK);
+  RadioLayout();
+  RadioClick(UI_ACTION_RADIO_VIEW, UI_RADIO_RUN);
+  assert(s_lab_requests == submitted);
+  s_lab_rc = PX4LITE_BUSY;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_NORMAL);
+  AssertLabelContains(s_row_labels[4], "Busy");
+  s_lab_rc = PX4LITE_OK;
+  submitted = s_lab_requests;
+  RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_NORMAL);
+  assert(s_lab_requests == submitted + 1U && s_last_operation == PX4LITE_LAB_NORMAL);
+  AssertLabelContains(s_page_info, "Silent");
+  test->failed = 1U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_row_labels[4], "failed");
+  test->failed = 0U;
+  test->mode = PX4LITE_LAB_MODE_NORMAL;
+  radio->fixed_verified = radio->fixed_transmission = 0U;
+  Display_LvglUpdateComm();
+  AssertLabelContains(s_page_info, "Normal");
+  assert(RadioButton(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START)->obj->state & LV_STATE_DISABLED);
+  s_framework_display.disabled_mask = (1UL << PX4LITE_MODULE_LORA);
+  ApplyDisplay(); CompleteLayout();
+  assert(!s_radio_view && UiExperimentPageClosed() && s_lab_requests == submitted + 1U);
+  s_framework_display.disabled_mask = 0U;
+  ApplyDisplay(); RadioLayout();
+  assert(s_radio_view == UI_RADIO_CLOSED && s_lab_requests == submitted + 1U);
+  memset(&s_framework_lab, 0, sizeof(s_framework_lab));
 }
 
 /** @brief 底栏跟踪活动告警快照的出现、解除和不可用三种状态。 */
@@ -672,16 +960,371 @@ static void TestImuReadings(void)
   AssertLabelContains(s_row_labels[1], "N/A");
 }
 
-/** @brief 默认远端版拒绝已裁剪页面，同时保留串口统计和 SD 记录页。 */
+/** @brief 同时检查默认裁剪版和另带 Inspect 按钮的满池布局。 */
 static void TestLocalPageSelection(void)
 {
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_SERIAL) == DISPLAY_OK);
+#if PX4LITE_ENABLE_LOCAL_CAPTURE
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_NMEA) == DISPLAY_OK);
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_INSPECTOR) == DISPLAY_OK);
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_SERIAL) == DISPLAY_OK);
+#else
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_NMEA) == DISPLAY_ERROR);
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_INSPECTOR) == DISPLAY_ERROR);
+#endif
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_OBSERVE) == DISPLAY_ERROR);
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_EVENT_HISTORY) == DISPLAY_ERROR);
   assert(s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL);
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_RECORD) == DISPLAY_OK);
+}
+
+/** @brief 真实按钮请求及详情子页复用池。触摸后按生产节奏重排或增量刷新。 */
+static void ImuClick(UiAction_t action, uint16_t argument)
+{
+  unsigned i, j;
+  UiButton_t *button = RadioButton(action, argument);
+  assert(!(button->obj->state & LV_STATE_DISABLED));
+  UiImuClick(button);
+  if (s_layout_requested) { CompleteLayout(); }
+  else { UiImuRefresh(); }
+  if (!s_imu_view) { return; }
+  assert(s_button_used == UI_NAV_COUNT + 3U + (s_imu_view == UI_IMU_CONFIRM ? 2U :
+         (s_imu_view == UI_IMU_REVIEW || s_imu_view == UI_IMU_REVIEW_ANGLES) ? 4U : 7U));
+  assert(s_button_used <= UI_BUTTON_COUNT && s_label_used <= UI_LABEL_COUNT);
+  assert(s_row_labels[UI_ALARM_SUMMARY_ROW] && s_row_labels[UI_ALARM_SUMMARY_ROW+1U]);
+  for (i = UI_NAV_COUNT + 3U; i < s_button_used; ++i) {
+    const lv_area_t *r = &s_buttons[i].obj->coords;
+    assert(r->x1 >= 8 && r->x2 < 792 && r->y1 >= 62 && r->y2 < 334 && r->y2-r->y1 >= 39);
+    for (j = UI_NAV_COUNT; j < i; ++j) {
+      const lv_area_t *p = &s_buttons[j].obj->coords;
+      assert(r->x1 > p->x2 || r->x2 < p->x1 || r->y1 > p->y2 || r->y2 < p->y1);
+    }
+    for (j = 0U; j < s_label_used; ++j) {
+      const lv_area_t *p = &s_labels[j]->coords;
+      assert(r->x1 > p->x2 || r->x2 < p->x1 || r->y1 > p->y2 || r->y2 < p->y1);
+    }
+  }
+}
+
+/** @brief 验证延时共用、锁存跨页、参数互斥、无效帧清屏和测量后八组数据浏览。 */
+static void TestImuTools(void)
+{
+  unsigned i;
+  Px4Lite_ImuLabView_t *v = &s_framework_imu_lab;
+  BindPool();
+  s_framework_display.disabled_mask = 0U;
+  ApplyDisplay();
+  assert(Display_SetHmiPage(DISPLAY_HMI_PAGE_AIRCRAFT) == DISPLAY_OK);
+  assert(Display_SetHmiPage(DISPLAY_HMI_PAGE_DETAILS) == DISPLAY_OK);
+  CompleteLayout();
+  assert(!s_imu_view && !s_imu_requests);
+  v->tau_ms = v->frame.tau_ms = 490U;
+  v->frame.sequence = 725U;
+  v->frame.accel[2] = 998.0f;
+  v->frame.valid = 1U;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_DATA);
+  AssertLabelContains(s_row_labels[2], "998");
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_DELAY);
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_LATCH);
+  assert(s_imu_requests == 1U && s_imu_request.action == IMULAB_LATCH && s_imu_request.delay_s == 3U);
+  v->latch_pending = 1U;
+  v->remaining_ms = 2000U;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[0], "Hold in 2.0 s");
+  v->latch_pending = 0U;
+  v->held = 1U;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_ANGLES);
+  AssertLabelContains(s_page_info, "HOLD");
+  AssertLabelContains(s_row_labels[1], "#725");
+  assert(RadioButton(UI_ACTION_IMU_TOOL, IMULAB_TAU)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_LIVE);
+  assert(s_imu_request.action == IMULAB_LIVE);
+  v->held = 0U;
+  UiImuRefresh();
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_TAU);
+  assert(s_imu_request.action == IMULAB_TAU && s_imu_request.tau_ms == 1000U);
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_DEFAULT);
+  assert(s_imu_request.action == IMULAB_TAU && s_imu_request.tau_ms == 490U);
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_INIT);
+  assert(s_imu_request.action == IMULAB_INIT);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_STATS);
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_TIME);
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_START);
+  assert(s_imu_request.action == IMULAB_START && s_imu_request.duration_s == 30U && s_imu_request.delay_s == 3U);
+  v->phase = IMULAB_WAIT;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[0], "Start in");
+  assert(RadioButton(UI_ACTION_IMU_TOOL, IMULAB_START)->obj->state & LV_STATE_DISABLED);
+  v->phase = IMULAB_RUNNING;
+  v->count = 300U;
+  v->elapsed_ms = 2990U;
+  v->stat[0].max_dev = 2.5f;
+  v->travel[1] = 120.0f;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[0], "2.990 s");
+  AssertLabelContains(s_row_labels[2], "2.500");
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_STOP);
+  assert(s_imu_request.action == IMULAB_STOP);
+  v->phase = IMULAB_PARTIAL;
+  v->partial = 1U;
+  v->measured_tau_ms = 1000U;
+  for (i = 1U; i <= IMULAB_GROUPS; ++i) {
+    ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_GROUP);
+    assert(s_imu_read_group == (i < IMULAB_GROUPS ? i : IMULAB_CORR));
+    AssertLabelContains(s_row_labels[0], "PARTIAL");
+    if (i == IMULAB_FUSION) {
+      AssertLabelContains(s_row_labels[5], "Measured tau 1000 ms");
+      AssertLabelContains(s_row_labels[5], "Current setting 490 ms");
+    }
+  }
+  AssertLabelContains(s_row_labels[3], "120.000");
+  v->end_reason = IMULAB_END_TIMEOUT;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[7], "over 200 ms");
+  v->end_reason = IMULAB_END_NONE;
+  v->phase = IMULAB_DONE;
+  v->gap_count = 2U;
+  v->max_interval_ms = 40U;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[0], "Done / gaps");
+  AssertLabelContains(s_row_labels[7], "Gaps 2 / max interval 40 ms");
+  assert(s_imu_requests == 7U);
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_CLEAR);
+  assert(s_imu_request.action == IMULAB_CLEAR);
+  v->frame.valid = 0U;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_DATA);
+  AssertLabelContains(s_row_labels[1], "No fresh");
+  assert(lv_label_get_text(s_row_labels[2])[0] == 0);
+  assert(UiImuParent() == UI_IMU_CLOSED && s_imu_requests == 8U);
+  s_framework_display.disabled_mask = 1UL << PX4LITE_MODULE_IMU;
+  ApplyDisplay();
+  assert(!s_imu_view && UiExperimentPageClosed() && s_imu_requests == 8U);
+}
+
+/** @brief 手动/定时追加、只读表格、选中帧跨视图、清空二次确认及模块隔离。 */
+static void TestImuRecords(void)
+{
+  Px4Lite_ImuLabView_t *v = &s_framework_imu_lab;
+  unsigned i, baseline, reads;
+  memset(v, 0, sizeof(*v));
+  BindPool();
+  s_framework_display.disabled_mask = 0U;
+  ApplyDisplay();
+  assert(Display_SetHmiPage(DISPLAY_HMI_PAGE_AIRCRAFT) == DISPLAY_OK);
+  assert(Display_SetHmiPage(DISPLAY_HMI_PAGE_DETAILS) == DISPLAY_OK);
+  CompleteLayout();
+  AssertLabelContains(RadioButton(UI_ACTION_IMU_VIEW, UI_IMU_DATA)->label, "Measurement");
+  v->frame.valid = v->held = 1U;
+  v->phase = IMULAB_RUNNING;
+  v->count = 500U;
+  v->frame.sequence = 901U;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_DATA);
+  AssertLabelContains(s_page_info, "Sensor Data");
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_RECORDS);
+  assert(UiImuParent() == UI_IMU_DATA && !s_imu_record_reads);
+  assert(RadioButton(UI_ACTION_IMU_VIEW, UI_IMU_REVIEW)->obj->state & LV_STATE_DISABLED);
+  assert(RadioButton(UI_ACTION_IMU_TOOL, UI_IMU_NEXT_PAGE)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_SAVE_ONE);
+  assert(s_imu_request.action == IMULAB_RECORD && s_imu_request.samples == 1U && s_imu_request.delay_s == 0U);
+  v->record_count = 1U;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[2], "1234567000");
+  AssertLabelContains(s_labels[s_record_first_cell + 3U], "12");
+  assert(s_imu_record_reads == 1U);
+  UiImuRefresh();
+  assert(s_imu_record_reads == 1U);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_SETUP);
+  assert(UiImuParent() == UI_IMU_RECORDS);
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_REC_DELAY);
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_RECORD);
+  assert(s_imu_request.delay_s == 3U && s_imu_request.samples == 1U);
+  for (i = 0U; i < 6U; ++i) { ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_INTERVAL); }
+  for (i = 0U; i < 8U; ++i) { ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_SAMPLES); }
+  AssertLabelContains(RadioButton(UI_ACTION_IMU_TOOL, IMULAB_RECORD)->label, "Start");
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_RECORD);
+  assert(s_imu_request.samples == 9U && s_imu_request.interval_s == 60U && s_imu_request.delay_s == 3U);
+  v->record_phase = IMULAB_WAIT;
+  v->record_remaining_ms = 2700U;
+  v->record_target = 10U;
+  v->record_interval_s = 60U;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[0], "Next in 2.7 s");
+  assert(RadioButton(UI_ACTION_IMU_VIEW, UI_IMU_CONFIRM)->obj->state & LV_STATE_DISABLED);
+  assert(RadioButton(UI_ACTION_IMU_TOOL, UI_IMU_SAMPLES)->obj->state & LV_STATE_DISABLED);
+  v->record_phase = IMULAB_RUNNING;
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_RECORD_STOP);
+  assert(s_imu_request.action == IMULAB_RECORD_STOP);
+  v->record_phase = IMULAB_DONE;
+  v->record_count = 10U;
+  UiImuRefresh();
+  assert(RadioButton(UI_ACTION_IMU_TOOL, IMULAB_RECORD)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_SAMPLES);
+  assert(s_record_samples == 10U);
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_SAMPLES);
+  assert(s_record_samples == 1U);
+  reads = s_imu_record_reads;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_RECORDS);
+  assert(s_imu_record_reads - reads == 5U && s_label_used < UI_LABEL_COUNT);
+  assert(RadioButton(UI_ACTION_IMU_TOOL, UI_IMU_SAVE_ONE)->obj->state & LV_STATE_DISABLED);
+  AssertLabelContains(s_row_labels[6], "1234567004");
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_NEXT_PAGE);
+  AssertLabelContains(s_row_labels[2], "> 06");
+  assert(RadioButton(UI_ACTION_IMU_TOOL, UI_IMU_NEXT_PAGE)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_FIELD);
+  AssertLabelContains(s_labels[s_record_first_cell+3U], "5.125");
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_SELECT);
+  AssertLabelContains(s_row_labels[3], "> 07");
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_REVIEW);
+  AssertLabelContains(s_page_info, "Record 7/10");
+  AssertLabelContains(s_row_labels[1], "#1006");
+  AssertLabelContains(s_row_labels[1], "23.50 C");
+  AssertLabelContains(s_row_labels[1], "MANUAL applied");
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_REVIEW_ANGLES);
+  AssertLabelContains(s_row_labels[1], "MANUAL applied");
+  AssertLabelContains(s_row_labels[4], "16.50");
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_NEXT);
+  AssertLabelContains(s_row_labels[1], "#1007");
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_PREV);
+  s_imu_bad_record = 6;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_RECORDS);
+  AssertLabelContains(s_row_labels[3], "N/A");
+  assert(!lv_label_get_text(s_labels[s_record_first_cell+6U])[0]);
+  s_imu_bad_record = -1;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[3], "1234567006");
+  ImuClick(UI_ACTION_IMU_TOOL, UI_IMU_PREV_PAGE);
+  AssertLabelContains(s_row_labels[2], "> 01");
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_SETUP);
+  baseline = s_imu_requests;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_CONFIRM);
+  assert(UiImuParent() == UI_IMU_SETUP);
+  AssertLabelContains(s_row_labels[4], "unaffected");
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_SETUP);
+  assert(s_imu_requests == baseline);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_CONFIRM);
+  ImuClick(UI_ACTION_IMU_TOOL, IMULAB_RECORD_CLEAR);
+  assert(s_imu_requests == baseline + 1U && s_imu_request.action == IMULAB_RECORD_CLEAR);
+  v->record_count = 0U;
+  UiImuRefresh();
+  assert(!lv_label_get_text(s_labels[s_record_first_cell+3U])[0]);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_SETUP);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_RECORDS);
+  s_imu_view = UiImuParent();
+  s_layout_requested = 1U;
+  CompleteLayout();
+  AssertLabelContains(s_page_info, "HOLD");
+  AssertLabelContains(s_row_labels[1], "#901");
+  AssertLabelContains(s_row_labels[0], "500 samples");
+  assert(Display_SetHmiPage(DISPLAY_HMI_PAGE_DETAILS) == DISPLAY_OK);
+  CompleteLayout();
+  assert(!s_imu_view && s_imu_requests == baseline + 1U);
+  for (i = UI_NAV_COUNT; i < s_button_used; ++i) { assert(!(s_buttons[i].obj->state & LV_STATE_DISABLED)); }
+}
+
+/** @brief 校准、延时、采集与统计的互斥状态不能由显示端绕过，历史显示使用帧内模式。 */
+static void TestBiasMode(void)
+{
+  UiButton_t *bias, *mode;
+  char text[DISPLAY_LVGL_VALUE_TEXT_LEN];
+  Px4Lite_ImuLabView_t *v = &s_framework_imu_lab;
+  memset(v, 0, sizeof(*v));
+  BindPool();
+  s_framework_display.disabled_mask = 0U;
+  ApplyDisplay();
+  s_bias_status.measurement_valid = 1U;
+  s_bias_status.bias_mode = PX4LITE_BIAS_AUTO;
+  s_bias_status.action = PX4LITE_ATTITUDE_ACTION_BIAS;
+  s_bias_status.auto_calibrating = 1U;
+  s_bias_status.phase = PX4LITE_ATTITUDE_COLLECTING;
+  s_bias_status.progress = 51U;
+  assert(Display_SetHmiPage(DISPLAY_HMI_PAGE_AIRCRAFT) == DISPLAY_OK);
+  CompleteLayout();
+  bias = RadioButton(UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_BIAS);
+  assert(bias->obj->state & LV_STATE_DISABLED);
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_BIAS);
+  assert(s_bias_calls == 0U);
+  AssertLabelContains(s_row_labels[3], "AUTO / calibrating");
+  s_bias_status.auto_calibrating = 0U;
+  s_bias_status.phase = PX4LITE_ATTITUDE_FAILED;
+  UiBiasRefresh();
+  assert(!(bias->obj->state & LV_STATE_DISABLED));
+  AssertLabelContains(s_row_labels[3], "not set");
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_BIAS);
+  assert(s_bias_calls == 1U && s_last_bias_action == PX4LITE_ATTITUDE_ACTION_BIAS);
+  s_bias_status.bias_mode = PX4LITE_BIAS_OFF;
+  s_bias_status.phase = PX4LITE_ATTITUDE_SUCCEEDED;
+  UiBiasRefresh();
+  assert(bias->obj->state & LV_STATE_DISABLED);
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_BIAS);
+  assert(s_bias_calls == 1U);
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_ZERO);
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_RESTORE);
+  assert(s_bias_calls == 3U && s_last_bias_action == PX4LITE_ATTITUDE_ACTION_RESTORE);
+  s_bias_status.bias_mode = PX4LITE_BIAS_MANUAL;
+  s_bias_status.bias_valid = 1U;
+  s_bias_status.bias_locked = 1U;
+  s_observation_frozen = 1U;
+  Display_LvglUpdateExperimentModule(PX4LITE_MODULE_IMU);
+  AssertLabelContains(s_row_labels[3], "MANUAL / applied / locked");
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_BIAS);
+  assert(s_bias_calls == 3U && (bias->obj->state & LV_STATE_DISABLED));
+  s_observation_frozen = 0U;
+  s_values[DISPLAY_HMI_VAR_ATTITUDE_ACTION] = PX4LITE_ATTITUDE_ACTION_MODE;
+  Display_LvglFormatAttitudePhase(text, PX4LITE_ATTITUDE_SUCCEEDED);
+  assert(!strcmp(text, "Bias mode changed"));
+  assert(Display_SetHmiPage(DISPLAY_HMI_PAGE_DETAILS) == DISPLAY_OK);
+  CompleteLayout();
+  v->frame.valid = v->held = 1U;
+  v->frame.bias_mode = PX4LITE_BIAS_OFF;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_DATA);
+  mode = RadioButton(UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_MODE);
+  AssertLabelContains(mode->label, "Bias MANUAL >");
+  AssertLabelContains(s_row_labels[1], "OFF raw");
+  assert(mode->obj->state & LV_STATE_DISABLED);
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_MODE);
+  assert(s_bias_calls == 3U);
+  s_bias_status.bias_locked = 0U;
+  UiImuRefresh();
+  assert(!(mode->obj->state & LV_STATE_DISABLED));
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_MODE);
+  assert(s_bias_calls == 4U && s_last_bias_action == PX4LITE_ATTITUDE_ACTION_MODE);
+  s_bias_status.bias_mode = PX4LITE_BIAS_AUTO;
+  s_bias_status.auto_calibrating = 1U;
+  s_bias_status.bias_valid = 0U;
+  s_bias_status.phase = PX4LITE_ATTITUDE_COLLECTING;
+  UiImuRefresh();
+  AssertLabelContains(mode->label, "Bias AUTO >");
+  AssertLabelContains(s_row_labels[7], "keep still   51%");
+  assert(mode->obj->state & LV_STATE_DISABLED);
+  assert(RadioButton(UI_ACTION_IMU_TOOL, IMULAB_LATCH)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_STATS);
+  assert(RadioButton(UI_ACTION_IMU_TOOL, IMULAB_START)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_DATA);
+  v->record_count = 1U;
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_RECORDS);
+  assert(RadioButton(UI_ACTION_IMU_TOOL, UI_IMU_SAVE_ONE)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_REVIEW);
+  AssertLabelContains(s_row_labels[1], "MANUAL applied");
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_RECORDS);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_SETUP);
+  assert(RadioButton(UI_ACTION_IMU_TOOL, IMULAB_RECORD)->obj->state & LV_STATE_DISABLED);
+  ImuClick(UI_ACTION_IMU_VIEW, UI_IMU_RECORDS);
+  s_imu_view = UiImuParent();
+  s_layout_requested = 1U;
+  CompleteLayout();
+  s_bias_status.auto_calibrating = 0U;
+  s_bias_status.phase = PX4LITE_ATTITUDE_FAILED;
+  UiImuRefresh();
+  AssertLabelContains(s_row_labels[7], "AUTO calibration failed");
+  s_bias_status.bias_mode = PX4LITE_BIAS_OFF;
+  s_bias_status.phase = PX4LITE_ATTITUDE_IDLE;
+  UiImuRefresh();
+  AssertLabelContains(RadioButton(UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_MODE)->label, "Bias OFF >");
+  s_bias_status.measurement_valid = 0U;
+  UiImuRefresh();
+  assert(RadioButton(UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_MODE)->obj->state & LV_STATE_DISABLED);
+  UiAttitudeClick(PX4LITE_ATTITUDE_ACTION_MODE);
+  assert(s_bias_calls == 4U);
 }
 
 int main(void)
@@ -691,7 +1334,9 @@ int main(void)
   TestModuleNavigationHighlight();
   TestSelectedLoraPeer();
   TestLoraControls();
+  TestLoraPowerWarning();
   TestLoraConfigReadback();
+  TestRadioExperiment();
   TestCurrentAlarmSummary();
   TestDetailsModule();
   TestClosedModuleShortcuts();
@@ -699,6 +1344,9 @@ int main(void)
   TestGnssReadings();
   TestImuReadings();
   TestLocalPageSelection();
-  puts("module pages: five routes, N/A when closed, reopen, navigation highlight, live/stale/frozen readings, details, alarms, local selection PASS");
+  TestImuTools();
+  TestImuRecords();
+  TestBiasMode();
+  puts("module pages: five routes, reopen, navigation, readings, alarms, LoRa Lab settings, verification, isolation and controls PASS");
   return 0;
 }

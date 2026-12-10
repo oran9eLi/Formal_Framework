@@ -12,6 +12,7 @@
  */
 
 #include "lv_port_disp.h"
+#include "business_template_config.h"
 
 #include "display_ssd1963.h"
 #include "display_hud_present.h"
@@ -204,7 +205,8 @@ uint8_t LvPortDisp_Init(void)
     {
       lv_disp_t *disp = lv_disp_drv_register(&s_disp_drv);
       if (!disp) { return 0U; }
-      lv_timer_set_period(_lv_disp_get_refr_timer(disp), 10U);
+      /* 与任务忙时节拍一致，避免隔一次唤醒才处理剩余条带。 */
+      lv_timer_set_period(_lv_disp_get_refr_timer(disp), BUSINESS_DISPLAY_BUSY_PERIOD_MS);
     }
     s_disp_registered = 1U;
   }

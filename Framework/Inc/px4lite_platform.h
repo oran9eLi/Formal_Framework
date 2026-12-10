@@ -144,7 +144,8 @@ Px4Lite_Result_t Px4Lite_GnssSetExperimentEnabled(uint8_t enabled);
  * @return 转换结果。
  * @retval PX4LITE_OK 成功输出测量。
  * @retval PX4LITE_INVALID_PARAM 参数为空。
- * @retval PX4LITE_NOT_READY 驱动暂无新数据或无有效定位。
+ * @retval PX4LITE_IDLE 无新合法帧，仍可读取byte_seen/last_byte_ms，不能发布旧测量。
+ * @retval PX4LITE_IO_ERROR 驱动异常，本轮无新测量可发布。
  */
 Px4Lite_Result_t Px4Lite_GnssRead(Px4Lite_SensorGnss_t *measurement);
 
@@ -504,7 +505,7 @@ typedef struct {
   uint32_t uart_done; /**< 本次上电 UART TC 次数，包括基础/实验/配置命令。 */
   uint32_t module_idle; /**< 本机 AUX 空闲帧数。 */
   uint8_t busy; /**< 配置忙标志。 */
-  uint8_t ready; /**< 课堂参数和正常模式已确认。 */
+  uint8_t ready; /**< 课堂基础参数和正常模式已确认，发射还须核对功率。 */
   uint8_t channel_known; /**< 信道及其余实际参数读回有效标志。 */
   uint8_t channel; /**< 实际 CH，0..83。 */
   uint32_t center_khz; /**< 信道中心频率，kHz。 */
@@ -516,10 +517,19 @@ typedef struct {
   uint8_t packet_bytes; /**< 串口分包长度，字节。 */
   uint8_t tx_power_dbm; /**< 模块发射功率档位，dBm。 */
   uint8_t fixed_transmission; /**< 1 为定点传输，0 为透明传输。 */
+  uint8_t fixed_verified; /**< 仅本次硬件会话通过专项配置独立核验时有效。 */
+  uint8_t lbt_enabled; /**< 实际读回的发送前监听开关。 */
+  uint8_t test_profile; /**< 专项预设编号，仅在 fixed_verified 有效时解释。 */
   uint8_t result; /**< 0 未知、1 忙、2 就绪、3 配置不匹配、4 超时、5 I/O、6 验证失败。 */
 } Px4Lite_LoRaConfig_t;
 /** @brief 只复制已发布配置与传输事实。 */
 void Px4Lite_LoRaCopyConfig(Px4Lite_LoRaConfig_t *out);
+/** @brief 临时切换专项预设或恢复透明配置。只由 CommTask 发起。 */
+Px4Lite_Result_t Px4Lite_LoRaTestProfile(uint8_t fixed, uint8_t profile, uint32_t now_ms);
+/** @brief 只撤销尚未交给DMA的无线数据帧，保留配置命令和在途DMA。 */
+void Px4Lite_LoRaCancelPendingTx(void);
+/** @brief 普通无线帧是否已完成本机发送收尾，不受功率准入或静默开关影响。 */
+uint8_t Px4Lite_LoRaTxDrained(void);
 /** @brief CommTask 请求仅修改信道。 */
 Px4Lite_Result_t Px4Lite_LoRaApplyChannel(uint8_t channel,uint32_t now_ms);
 /** @brief 配置区原始读取；只供 Framework 配置服务使用。 */

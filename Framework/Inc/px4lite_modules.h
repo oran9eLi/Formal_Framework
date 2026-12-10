@@ -13,6 +13,7 @@
 
 #include "px4lite_types.h"
 #include "px4lite_attitude.h"
+#include "px4lite_imu_lab.h"
 
 /**
  * @brief 复位 Framework 模块状态、统计计数、启动时间和附加连接提示基线。
@@ -151,6 +152,12 @@ Px4Lite_Result_t Px4Lite_RequestAttitudeLevelCalibration(void);
 Px4Lite_Result_t Px4Lite_RequestAttitudeAction(Px4Lite_AttitudeAction_t action);
 /** @brief 复制估计任务发布的操作状态；无测量时仍可查看失败和进度。 */
 Px4Lite_Result_t Px4Lite_CopyAttitudeStatus(Px4Lite_AttitudeStatus_t *out);
+/** @brief 排队本机 IMU 教学命令；估计任务独占测量工作区。 */
+Px4Lite_Result_t Px4Lite_RequestImuLab(const Px4Lite_ImuLabRequest_t *request);
+/** @brief 获取选定数据组、实时或锁存帧和统计状态，now_ms 为开机毫秒。 */
+Px4Lite_Result_t Px4Lite_CopyImuLab(uint8_t group, Px4Lite_ImuLabView_t *out, uint32_t now_ms);
+/** @brief 从本机记录复制一帧，index 从 0 开始。 */
+Px4Lite_Result_t Px4Lite_CopyImuRecord(uint8_t index, Px4Lite_ImuLabFrame_t *out);
 
 /**
  * @brief 初始化 LoRa/comm 模块和 MAVLink 发送器。

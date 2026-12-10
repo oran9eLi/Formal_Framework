@@ -12,11 +12,21 @@
 typedef enum { PX4LITE_LAB_GNSS=0, PX4LITE_LAB_ATTITUDE, PX4LITE_LAB_POWER, PX4LITE_LAB_ENVIRONMENT } Px4Lite_LabData_t;
 /** @brief 用户主动操作；EDIT 会停止连续发送，RESTORE 分别返回地址与信道结果。 */
 typedef enum { PX4LITE_LAB_EDIT=0, PX4LITE_LAB_SEND, PX4LITE_LAB_START, PX4LITE_LAB_STOP,
-  PX4LITE_LAB_SAVE_NODE, PX4LITE_LAB_APPLY_CHANNEL, PX4LITE_LAB_RESTORE } Px4Lite_LabOperation_t;
+  PX4LITE_LAB_SAVE_NODE, PX4LITE_LAB_APPLY_CHANNEL, PX4LITE_LAB_RESTORE,
+  PX4LITE_LAB_TEST_APPLY, PX4LITE_LAB_TEST_START, PX4LITE_LAB_TEST_STOP,
+  PX4LITE_LAB_SILENT, PX4LITE_LAB_NORMAL } Px4Lite_LabOperation_t;
+/** @brief 只有普通模式运行原有广播和遥测组。专项停止后仍保持隔离。 */
+typedef enum {
+  PX4LITE_LAB_MODE_NORMAL = 0, PX4LITE_LAB_MODE_SILENT, PX4LITE_LAB_MODE_TEST
+} Px4Lite_LabMode_t;
+/** @brief 专项预设编号与驱动的定点读回编号对应。 */
+typedef enum {
+  PX4LITE_LAB_BASELINE = 0, PX4LITE_LAB_LBT, PX4LITE_LAB_AIR_4800, PX4LITE_LAB_PACKET_64
+} Px4Lite_LabProfile_t;
 /** @brief 会话结果，QUEUED 只证明进入驱动发送流程。 */
 typedef enum { PX4LITE_LAB_STOPPED=0, PX4LITE_LAB_RUNNING, PX4LITE_LAB_QUEUED,
   PX4LITE_LAB_NO_DATA, PX4LITE_LAB_RATE_LIMIT, PX4LITE_LAB_UNAVAILABLE, PX4LITE_LAB_CONFIG_BUSY,
-  PX4LITE_LAB_PROFILE, PX4LITE_LAB_ERROR } Px4Lite_LabResult_t;
+  PX4LITE_LAB_PROFILE, PX4LITE_LAB_ERROR, PX4LITE_LAB_POWER_LIMIT } Px4Lite_LabResult_t;
 /** @brief 完整操作请求；所有参数范围在 CommTask 再次校验。 */
 typedef struct {
   Px4Lite_LabOperation_t operation; /**< 操作类型。 */
@@ -24,7 +34,28 @@ typedef struct {
   uint32_t interval_ms; /**< 1000/2000/5000/10000 ms。 */
   uint8_t node_id; /**< 1..250；RESTORE 使用 UID 默认。 */
   uint8_t channel; /**< 23/26/29/32。 */
+  uint16_t target; /**< 专项接收端地址，1、2或0xFFFF。 */
+  uint16_t length; /**< 专项完整MAVLink帧长度，字节，不含三字节模块前缀。 */
+  uint16_t count; /**< 专项帧数，10、50、100或0连续。 */
+  uint8_t profile; /**< 专项预设编号，0..3。 */
 } Px4Lite_LabRequest_t;
+/** @brief 专项发送独立状态，不用基础广播或旧实验累计值冒充本轮结果。 */
+typedef struct {
+  uint8_t mode;        /**< 当前无线发送模式。 */
+  uint8_t profile;     /**< 本次申请的预设编号。 */
+  uint8_t verified;    /**< 本次申请已完成且仍与真实定点读回相符。 */
+  uint8_t running;     /**< 正在按周期提交专项帧。 */
+  uint8_t configuring; /**< 正在申请或核验临时配置。 */
+  uint8_t failed;      /**< 本轮配置或发送异常，需人工重新确认。 */
+  uint8_t draining;    /**< 等待已提交帧在本地收尾。 */
+  uint16_t target;     /**< 本轮接收端地址。 */
+  uint16_t length;     /**< 本轮MAVLink帧长度，字节。 */
+  uint16_t count;      /**< 本轮计划帧数，0连续。 */
+  uint32_t interval_ms; /**< 发送间隔，毫秒。 */
+  uint32_t round_id;   /**< 本次上电递增的实验轮号。 */
+  uint32_t queued;     /**< 本轮进入驱动的帧数，不代表对端收到。 */
+  uint32_t errors;     /**< 本轮配置或提交失败次数。 */
+} Px4Lite_LabTest_t;
 /** @brief 应用只读状态，配置和实验结果各自独立。 */
 typedef struct {
   uint32_t generation; /**< 可见状态变更序号。 */
@@ -42,13 +73,18 @@ typedef struct {
   uint8_t running; /**< 连续发送由学生启动。 */
   uint8_t pending; /**< 一组待发送；不会积累历史组。 */
   uint8_t request_pending; /**< 请求槽是否占用。 */
+  Px4Lite_LabTest_t test; /**< 专项状态；普通模式保留最后一轮计数。 */
 } Px4Lite_LabSnapshot_t;
 /** @brief 启动默认 Attitude/2000 ms/STOPPED。 */
 void Px4Lite_LoraLabInit(uint32_t now_ms);
-/** @brief 任务上下文提交；Stop 优先且清除尚未消费请求。 */
+/** @brief Stop 优先清除未消费请求。发送功率未知或超限时 Send/Start 返回 NOT_READY。 */
 Px4Lite_Result_t Px4Lite_LoraLabRequest(const Px4Lite_LabRequest_t *request);
 /** @brief CommTask 消费请求、配置收尾与周期调度。 */
 void Px4Lite_LoraLabRun(uint32_t now_ms);
+/** @brief CommTask调用，在推进硬件前撤销已受理静默/停止请求对应的等待帧。 */
+void Px4Lite_LoraLabBeforeService(void);
+/** @brief CommTask独占的无线发送分派，区分普通、静默和本轮定点测试。 */
+Px4Lite_Result_t Px4Lite_LoraLabDispatch(uint32_t now_ms);
 /** @brief 复制已发布状态，不触碰硬件。 */
 void Px4Lite_LoraLabCopy(Px4Lite_LabSnapshot_t *out);
 /** @brief CommTask 查询本次待发送组。 */

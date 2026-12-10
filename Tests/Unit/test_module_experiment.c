@@ -66,6 +66,8 @@ void Px4Lite_LoRaRequestReinit(void) { assert(0); }
 Px4Lite_Result_t Px4Lite_LoRaService(uint32_t now) { assert(now == clock_ms); lora_runs++; return PX4LITE_OK; }
 void Px4Lite_LoRaPause(void) { assert(!s_critical); lora_pauses++; }
 void Px4Lite_LoraLabRun(uint32_t now) { assert(now == clock_ms); }
+void Px4Lite_LoraLabBeforeService(void) { assert(!s_critical); }
+Px4Lite_Result_t Px4Lite_LoraLabDispatch(uint32_t now) { return Px4Lite_MavlinkTxRun(now); }
 Px4Lite_Result_t Px4Lite_LoraLabRequest(const Px4Lite_LabRequest_t *request)
 { assert(request->operation == PX4LITE_LAB_STOP); return PX4LITE_OK; }
 void Px4Lite_RemoteDiscoveryRun(uint32_t now) { assert(now == clock_ms); }

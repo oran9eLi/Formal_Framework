@@ -165,6 +165,9 @@ typedef struct {
   uint8_t counts_source[GNSS_COUNTS_COUNT]; /**< 四项计数来源，未提供为NONE，不推断未知星座。 */
   uint32_t counts_update_ms[GNSS_COUNTS_COUNT]; /**< 四项计数各自的完整报告时刻，单位ms。 */
   uint8_t dop_solution_mask; /**< bit0..6表示DOP来源自己的导航解/同iTOW PVT成立；present/fresh仍须另判。 */
+  uint8_t byte_seen;     /**< 已收到串口字节为1，时间0也有效。 */
+  uint8_t fast_stream;   /**< 已实测连续约200ms的同源导航状态间隔为1，独立于定位和配置应答。 */
+  uint32_t last_byte_ms; /**< 本次启用后最近收到串口字节的时刻，ms，含坏帧，不能续期定位或有效帧。 */
 } Gnss_Snapshot_t;
 
 /**
@@ -273,6 +276,8 @@ void Sensor_GNSS_DiscardExperimentData(void);
  *          不重建RX；命令未确认和失败计数仍保留，不表示定位成功。
  *          原始字节连续静默6秒时由owner在下一周期复核；已有DMA或UART输入则继续收数。
  *          warm解析器Init不推迟静默观察，实际重建失败沿用2秒退避。
+ *          重开成功后首帧前再次发生UART错误可在距上次重建100ms后重试一次；
+ *          连续2秒有效GGA/PVT后恢复资格，DMA故障仍按2秒退避。
  *          自动软恢复请求在本拍输入解析后复核；2秒内有字节或合法帧则撤销过期请求。
  *          完整CRC正确的未知UBX也更新链路事实，但不授权任何测量域。
  *

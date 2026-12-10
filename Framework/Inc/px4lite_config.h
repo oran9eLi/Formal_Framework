@@ -112,7 +112,7 @@
 #endif
 /** @brief 本地自动结果提示派生开关；Pi模式下只关闭本地提示来源，不改变命令执行或模块插拔。 */
 #define PX4LITE_RPI_LOCAL_RESULT_FEEDBACK (PX4LITE_ENABLE_RPI_COMMAND_FEEDBACK && !PX4LITE_RPI_RESULT_SOURCE_PI)
-/** @brief 模块稳定连接恢复/中断提示；与命令结果和启动音开关独立。 */
+/** @brief 模块稳定连接恢复/中断只保留RGB灯效，所有模块插拔静音；与命令结果和启动音开关独立。 */
 #ifndef PX4LITE_ENABLE_MODULE_CONNECTION_FEEDBACK
 #define PX4LITE_ENABLE_MODULE_CONNECTION_FEEDBACK 1U
 #endif
@@ -201,7 +201,8 @@
 
 #define PX4LITE_GNSS_STARTUP_GRACE_MS    5000U
 #define PX4LITE_GNSS_INSERT_CHECK_MS     1500U
-#define PX4LITE_GNSS_OFFLINE_MS          2000U
+#define PX4LITE_GNSS_OFFLINE_MS          2000U /**< 低速、未确认速率时保留兼容门限。 */
+#define PX4LITE_GNSS_FAST_OFFLINE_MS      500U /**< 实测连续5Hz后，最后一帧至判失效的最短时间，ms。 */
 #define PX4LITE_GNSS_MAX_AGE_MS          1500U
 #define PX4LITE_IMU_STARTUP_GRACE_MS     2000U
 #define PX4LITE_IMU_OFFLINE_MS           2000U

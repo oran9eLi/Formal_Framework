@@ -23,8 +23,15 @@
 
 #define GNSS_FIX_MIN_SATS 3U
 #define GNSS_RECOVER_RETRY_MS 2000U
+#define GNSS_UART_RETRY_MS 100U       /**< 首帧前再次发生UART错误时，两次重建的最小间隔，ms。 */
+#define GNSS_UART_STABLE_MS 2000U     /**< 恢复一次快速重试资格所需的连续导航输入，ms。 */
+#define GNSS_UART_NAV_GAP_MS 1500U    /**< 兼容1Hz导航流的最大相邻间隔，ms。 */
 #define GNSS_RX_BUDGET 512U
 #define GNSS_FIXED_BAUD_BPS 115200U
+#define GNSS_NAV_PERIOD_MS 200U    /**< 只写运行时配置，目标5Hz。 */
+#define GNSS_NAV_STREAK 3U         /**< 至少连续3个同源间隔，排除配置应答和单批突发。 */
+#define GNSS_NAV_JITTER_MS 60U     /**< 接收时间容差，单位ms。 */
+#define GNSS_NAV_GAP_MS 500U       /**< 快速流中断后重学速率，不延续上次插入的配置。 */
 #define GNSS_PROBE_INTERVAL_MS 1100U
 #define GNSS_ACK_WAIT_MS 1200U
 #define GNSS_LINK_LOSS_MS 6000U
@@ -80,6 +87,15 @@ static uint8_t s_silence_recovery_pending; /**< 本owner因无原始字节请求
 static Gnss_Diagnostics_t s_diag_work, s_diag_published;
 static uint8_t s_driver_started, s_diag_ready;
 static uint8_t s_recover_attempt_seen;
+/** @brief sensor独占。仅成功重开后、首个合法帧到达前允许一次UART快速重试。 */
+static struct {
+  uint32_t uart_errors;    /**< 重建成功时的UART错误累计值。 */
+  uint32_t dma_errors;     /**< 同时记录DMA错误，混合故障仍走常规退避。 */
+  uint32_t stable_from_ms; /**< 连续有效GGA/PVT的起点，单位ms，允许回绕。 */
+  uint8_t timing;          /**< 已开始观察连续导航数据。 */
+  uint8_t available;       /**< 本次故障期间尚有一次快速重试机会。 */
+  uint8_t awaiting_frame;  /**< 重建成功后还没收到合法协议帧。 */
+} s_uart_retry;
 static Ubx_Parser_t s_ubx;
 static uint8_t s_tx_command[64];
 
@@ -98,6 +114,9 @@ static uint8_t s_raw_work[GNSS_RAW_FORWARD_MAX_BYTES]; /**< 独立原帧转发�
 typedef struct {
   uint32_t stage_ms;        /**< 当前阶段起点，ms，stage_seen区分合法0。 */
   uint32_t last_tx_ms;      /**< 最近命令被BSP接受的时刻，ms。 */
+  uint32_t rate_ms;         /**< 最近完整导航状态的接收时刻，ms。 */
+  uint8_t rate_source;      /**< 独立计时的PVT或GGA，0为尚无样本。 */
+  uint8_t rate_streak;      /**< 连续符合200ms节拍的间隔数，饱和于GNSS_NAV_STREAK。 */
   uint32_t pvt_ms;          /**< 最近结构有效PVT时刻，ms。 */
   uint32_t pvt_itow;        /**< 最近PVT导航周内时刻，ms。 */
   uint32_t dop_ms;          /**< 最近DOP消费时刻，ms。 */
@@ -113,6 +132,7 @@ typedef struct {
   uint8_t attempts;        /**< 当前配置已提交次数，0..3。 */
   uint8_t awaiting_ack;    /**< 1表示仅接受匹配当前命令的ACK/NAK。 */
   uint8_t expected_id;     /**< 当前等待CFG消息id。 */
+  uint8_t rate_rejected;   /**< 提速被拒或超时后仍尝试开启逐星输出，不能确认整组成功。 */
   uint8_t waiting_nav;     /**< 1表示ACK已齐，仍等待后续PVT确认。 */
   uint8_t pvt_seen;        /**< 1曾收到结构有效PVT。 */
   uint8_t pvt_position_ok; /**< 最近PVT自身位置成立，用于同iTOW DOP授权，不由GSA/GGA代替。 */
@@ -122,6 +142,7 @@ typedef struct {
 } Gnss_LinkContext_t;
 static Gnss_LinkContext_t s_link;
 
+static void Gnss_StartDetection(uint32_t now);
 static void Gnss_FeedAndParse(uint32_t now);
 static void Gnss_UpdateState(void);
 static void Gnss_ParseGga(const Nmea_Sentence_t *sentence, uint32_t now);
@@ -292,6 +313,29 @@ static uint16_t Gnss_ReadNmeaDop(const Nmea_Sentence_t *sentence, uint8_t index)
 }
 
 /**
+ * @brief 同源GGA或PVT的实收节拍，允许0星。重复帧、协议切换及慢速流均不能凑齐快档。
+ */
+static void Gnss_ObserveRate(uint8_t source, uint32_t now)
+{
+  uint32_t delta = now - s_link.rate_ms;
+  /* 只有结构有效的导航状态能恢复资格，室内0星也可。ACK和单纯字节活动不计入。 */
+  if (!s_uart_retry.available) {
+    if (!s_uart_retry.timing || delta > GNSS_UART_NAV_GAP_MS) {
+      s_uart_retry.stable_from_ms = now;
+      s_uart_retry.timing = 1U;
+    } else if ((uint32_t)(now - s_uart_retry.stable_from_ms) >= GNSS_UART_STABLE_MS) {
+      s_uart_retry.available = 1U;
+    }
+  }
+  if (source == s_link.rate_source && delta >= GNSS_NAV_PERIOD_MS - GNSS_NAV_JITTER_MS &&
+      delta <= GNSS_NAV_PERIOD_MS + GNSS_NAV_JITTER_MS) {
+    if (s_link.rate_streak < GNSS_NAV_STREAK) { s_link.rate_streak++; }
+  } else { s_link.rate_streak = 0U; }
+  s_link.rate_ms = now;
+  s_link.rate_source = source;
+}
+
+/**
  * @brief GGA独立更新完整定位状态/总卫星事实和有效位置/海拔，不续期速度或UTC。
  * @details quality和总卫星数字段完整有效时，即使无fix、卫星不足或坐标缺失也保留真实卫星数；
  *          状态字段畸形则撤销状态有效位，不续期旧状态，不把未知包装为已知0颗。
@@ -325,6 +369,7 @@ static void Gnss_ParseGga(const Nmea_Sentence_t *sentence, uint32_t now)
     geo.hdop_cm = reported_hdop;
   }
   if (altitude_ok != 0U) { altitude_mm = (int32_t)(altitude * 1000.0); }
+  if (status_ok) { Gnss_ObserveRate(GNSS_SOURCE_NMEA_GGA, now); }
   primask = BSP_Critical_Enter();
   s_snapshot.valid_mask &= ~(GNSS_VALID_POSITION | GNSS_VALID_ALTITUDE | GNSS_VALID_NAV_STATUS);
   s_snapshot.fix_valid = position_ok;
@@ -524,6 +569,7 @@ static void Gnss_UpdateState(void)
 {
   uint32_t primask = BSP_Critical_Enter();
 
+  s_snapshot.fast_stream = (uint8_t)(s_link.rate_streak >= GNSS_NAV_STREAK);
   if (s_snapshot.rx_sequence == 0U) {
     s_snapshot.data_state = GNSS_DATA_NONE;
   } else {
@@ -555,11 +601,15 @@ Gnss_Result_t Sensor_GNSS_Init(void)
     s_driver_started = 1U;
     s_recover_rx_pending = 0U;
     s_recover_attempt_seen = 0U;
+    memset(&s_uart_retry, 0, sizeof(s_uart_retry));
+    s_uart_retry.available = 1U;
     s_rx_silence_since_ms = 0U;s_rx_silence_timed = 0U;s_silence_recovery_pending = 0U;
   }
   /* 注册表软恢复只清解析/测量，不擦累计诊断、版本探测进度或正在等待的配置阶段。 */
+  s_uart_retry.timing = 0U;
   primask = BSP_Critical_Enter();
   memset(&s_snapshot, 0, sizeof(s_snapshot));
+  s_link.rate_source = 0U; s_link.rate_streak = 0U;
   s_link.pvt_seen = 0U;
   s_link.pvt_position_ok = 0U;
   s_link.dop_seen = 0U;
@@ -621,10 +671,22 @@ static void Gnss_CheckRxSilence(uint32_t now)
 }
 
 /**
+ * @brief 只在常规退避期检查最新硬件事实，不提前重试DMA、静默或软件发起的重建。
+ * @details 重开失败、已收到首帧或没有新的UART错误时保留2秒间隔。
+ */
+static uint8_t Gnss_CanRetryUart(uint32_t elapsed_ms, BSP_GNSS_TransportInfo_t *info)
+{
+  if (!s_recover_rx_pending || !s_uart_retry.available || !s_uart_retry.awaiting_frame ||
+      elapsed_ms < GNSS_UART_RETRY_MS) { return 0U; }
+  return (uint8_t)(BSP_GNSS_CopyTransportInfo(info) == BSP_STATUS_OK &&
+                   info->uart_errors != s_uart_retry.uart_errors && info->dma_errors == s_uart_retry.dma_errors);
+}
+
+/**
  * @brief sensor唯一采集任务处理恢复请求和协议字节，now_ms为真实毫秒。
  * @details 串口恢复始终保持115200bit/s；软复位及硬件恢复均保留上电累计诊断。
  *          收新字节前撤销寿命达到500ms的UBX半帧，不重启UART或续期有效数据。
- *          TX单独中止成功只标配置未确认；真实接收错误仍保留IO_ERROR和原恢复。
+ *          TX单独中止成功只标配置未确认；重开后首帧前再次出现UART错误可在100ms重试一次。
  *          连续6秒没有原始字节才请求下拍重建；实际重建尝试重新观察，失败仍2秒退避。
  *          自动软恢复在本拍解析后复核活动；近期输入使过期请求失效，不清新帧或半帧。
  *          本入口只由sensor任务调用且不可重入；恢复传输事实用owner静态暂存，
@@ -649,9 +711,11 @@ Gnss_Result_t Sensor_GNSS_Service(uint32_t now_ms)
     s_silence_recovery_pending = 0U;
   }
   if (s_recover_rx_pending || s_silence_recovery_pending) {
-    if ((!s_recover_attempt_seen) || ((uint32_t)(now_ms - s_recover_rx_last_ms) >= GNSS_RECOVER_RETRY_MS)) {
-      /** @brief sensor所有者独占的重建前后事实，避免嵌套接收解析占用80B调用栈。 */
-      static BSP_GNSS_TransportInfo_t before,after;
+    /** @brief sensor独占重建前后事实，避免嵌套解析占用调用栈。 */
+    static BSP_GNSS_TransportInfo_t before,after;
+    uint32_t elapsed_ms = now_ms - s_recover_rx_last_ms;
+    uint8_t backoff = (uint8_t)(s_recover_attempt_seen && elapsed_ms < GNSS_RECOVER_RETRY_MS);
+    if (!backoff || Gnss_CanRetryUart(elapsed_ms, &before)) {
       uint8_t preserve_link=0U,interrupted_tx=0U;
       BSP_Status_t recovery;
       memset(&before,0,sizeof(before));memset(&after,0,sizeof(after));
@@ -660,17 +724,27 @@ Gnss_Result_t Sensor_GNSS_Service(uint32_t now_ms)
       }
       recovery = s_silence_recovery_pending ? BSP_GNSS_RecoverRxIfIdle() : BSP_GNSS_RecoverRx();
       if (recovery != BSP_STATUS_BUSY || !s_silence_recovery_pending) {
+        s_uart_retry.timing = 0U;
+        s_uart_retry.awaiting_frame = 0U;
+        if (backoff || recovery != BSP_STATUS_OK) { s_uart_retry.available = 0U; }
         s_recover_rx_last_ms = now_ms;
         s_recover_attempt_seen = 1U;
         Gnss_MarkRxObservation(now_ms);
         s_recover_rx_pending = (uint8_t)(recovery != BSP_STATUS_OK);
       }
       if (recovery == BSP_STATUS_OK) {
-        if(preserve_link && (BSP_GNSS_CopyTransportInfo(&after)!=BSP_STATUS_OK || !after.initialized ||
+        uint8_t ready = (uint8_t)(BSP_GNSS_CopyTransportInfo(&after) == BSP_STATUS_OK && after.initialized);
+        if (ready && !s_silence_recovery_pending && s_uart_retry.available) {
+          s_uart_retry.uart_errors = after.uart_errors;
+          s_uart_retry.dma_errors = after.dma_errors;
+          s_uart_retry.awaiting_frame = 1U;
+        }
+        if(preserve_link && (!ready ||
             after.uart_errors!=before.uart_errors || after.dma_errors!=before.dma_errors)) { preserve_link=0U; }
         Gnss_ResetFraming(now_ms, 1U);
         s_link.tx_watchdog_seen=0U;
         if(!preserve_link) {
+          s_link.rate_source = 0U; s_link.rate_streak = 0U;
           s_link.pvt_seen = 0U; s_link.pvt_position_ok = 0U; s_link.dop_seen = 0U;
           s_link.stage_seen = 0U; s_link.probes = 0U; s_link.awaiting_ack = 0U; s_link.waiting_nav = 0U;
           s_diag_work.state = GNSS_LINK_SCAN; s_diag_work.version_seen = 0U;
@@ -682,6 +756,14 @@ Gnss_Result_t Sensor_GNSS_Service(uint32_t now_ms)
     if (s_recover_rx_pending != 0U) { s_diag_work.state = GNSS_LINK_IO_ERROR; result = GNSS_RESULT_IO_ERROR; }
   }
   if (result == GNSS_RESULT_OK) {
+    /* 在本轮新数据覆盖旧时间前识别重插。短时断电会丢失RAM配置。
+       只有已完成配置的接收态才重探测，不绕过失败退避，也不重启DMA。 */
+    uint32_t silence = now_ms - s_diag_work.last_rx_ms;
+    uint8_t fast = (uint8_t)(s_link.rate_streak >= GNSS_NAV_STREAK);
+    if (s_diag_work.rx_seen && (fast ? silence >= GNSS_NAV_GAP_MS : silence > GNSS_SOFT_RECOVER_QUIET_MS)) {
+      if (s_diag_work.state == GNSS_LINK_RECEIVING && s_diag_work.config_confirmed) { Gnss_StartDetection(now_ms); }
+      s_link.rate_source = 0U; s_link.rate_streak = 0U;
+    }
     BSP_GNSS_RxIdleCallback(0U);
     Gnss_FeedAndParse(now_ms);
     Gnss_LinkStep(now_ms);
@@ -871,6 +953,7 @@ static void Gnss_RecordValidSentence(uint32_t now)
 {
   uint32_t primask = BSP_Critical_Enter();
 
+  s_uart_retry.awaiting_frame = 0U;
   s_snapshot.last_rx_ms = now;
   s_rx_sequence_counter++;
   if (s_rx_sequence_counter == 0U) { s_rx_sequence_counter = 1U; }
@@ -900,6 +983,11 @@ static void Gnss_FeedAndParse(uint32_t now)
 
     if (received == 0U) { break; }
     budget = (uint16_t)(budget - received);
+    {
+      uint32_t primask = BSP_Critical_Enter();
+      s_snapshot.last_byte_ms = now; s_snapshot.byte_seen = 1U;
+      BSP_Critical_Exit(primask);
+    }
     s_diag_work.rx_bytes += received; s_diag_work.last_rx_ms = now; s_diag_work.rx_seen = 1U;
     Gnss_MarkRxObservation(now);
     drop = BSP_GNSS_GetDropCount();
@@ -1118,6 +1206,7 @@ static void Gnss_ParsePvt(uint32_t now)
   }
   if (velocity_ok) { int32_t normal = heading % 36000000L; if (normal < 0) { normal += 36000000L; } course = (uint32_t)normal / 1000U; }
   if (s_link.dop_seen && s_link.dop_itow == itow && (uint32_t)(now - s_link.dop_ms) <= GNSS_PVT_FRESH_MS) { hdop = s_link.hdop; }
+  if (status_ok) { Gnss_ObserveRate(GNSS_SOURCE_UBX_PVT, now); }
   s_link.pvt_seen = 1U; s_link.pvt_ms = now; s_link.pvt_itow = itow; s_link.pvt_count++; s_link.pvt_position_ok = position_ok;
   primask = BSP_Critical_Enter();
   s_snapshot.valid_mask &= ~(GNSS_VALID_POSITION | GNSS_VALID_VELOCITY | GNSS_VALID_ALTITUDE | GNSS_VALID_TIME | GNSS_VALID_NAV_STATUS);
@@ -1169,6 +1258,17 @@ static void Gnss_Unconfirmed(uint32_t now)
 {
   s_diag_work.state = GNSS_LINK_UNCONFIRMED; s_diag_work.config_confirmed = 0U;
   s_link.awaiting_ack = 0U; s_link.waiting_nav = 0U; s_link.stage_ms = now; s_link.stage_seen = 1U;
+}
+
+/** @brief 不支持提速的模块仍发送SAT启用指令，保留未确认和原重试退避。 */
+static void Gnss_ConfigFailure(uint32_t now)
+{
+  if (s_diag_work.config_step == 2U) {
+    s_link.rate_rejected = 1U;
+    s_diag_work.config_step = 3U;
+    s_link.attempts = 0U;
+    s_link.awaiting_ack = 0U;
+  } else { Gnss_Unconfirmed(now); }
 }
 
 /** @brief MON-VER基础字段必须是有界、非空且NUL结尾的可打印版本文本。 */
@@ -1273,10 +1373,11 @@ static void Gnss_ProcessUbx(uint32_t now)
   } else if (s_ubx.class_id == 0x05U && s_ubx.message_id <= 1U && length == 2U) {
     if (s_diag_work.state == GNSS_LINK_CONFIGURE && s_link.awaiting_ack && p[0] == 0x06U && p[1] == s_link.expected_id) {
       s_link.awaiting_ack = 0U;
-      if (s_ubx.message_id == 0U) { s_diag_work.nak_count++; Gnss_Unconfirmed(now); }
+      if (s_ubx.message_id == 0U) { s_diag_work.nak_count++; Gnss_ConfigFailure(now); }
       else {
         s_diag_work.ack_count++; s_diag_work.config_step++; s_link.attempts = 0U;
         if (s_diag_work.config_step == s_diag_work.config_total) {
+          if (s_link.rate_rejected) { Gnss_Unconfirmed(now); return; }
           s_link.waiting_nav = 1U; s_link.confirm_pvt_count = s_link.pvt_count; s_link.stage_ms = now;
         }
       }
@@ -1299,30 +1400,32 @@ static BSP_Status_t Gnss_SendCommand(uint8_t message_class, uint8_t message_id, 
   return result;
 }
 
-/** @brief 构造PVT/DOP/SAT及1Hz导航四项课堂配置；仅RAM，不保存Flash，不关闭NMEA。 */
+/** @brief 先启用同历元PVT/DOP，再请求5Hz，最后按实测节拍设置SAT约1Hz。仅RAM，不关闭NMEA。 */
 static BSP_Status_t Gnss_SendConfiguration(uint32_t now)
 {
   uint8_t payload[24];
-  uint16_t length, rate_ms = 1000U;
+  uint16_t length, rate_ms = GNSS_NAV_PERIOD_MS;
+  uint8_t divisor = (uint8_t)((s_diag_work.config_step == 3U && s_link.rate_streak >= GNSS_NAV_STREAK &&
+      (uint32_t)(now - s_link.rate_ms) < GNSS_NAV_GAP_MS) ? (1000U / GNSS_NAV_PERIOD_MS) : 1U);
   uint8_t step = s_diag_work.config_step;
   memset(payload, 0, sizeof(payload));
   if (s_diag_work.protocol_version_x100 >= 2700U) {
     payload[1] = 1U; /* CFG-VALSET layers.bit0=RAM；BBR/Flash位不置。 */
     s_link.expected_id = 0x8AU;
-    if (step < 3U) {
+    if (step != 2U) {
       uint32_t key = (step == 0U) ? 0x20910007UL : ((step == 1U) ? 0x20910039UL : 0x20910016UL);
       Gnss_Put32(payload + 4, key);
-      payload[8] = 1U; length = 9U;
+      payload[8] = divisor; length = 9U;
     } else {
       Gnss_Put32(payload + 4, 0x30210001UL); Gnss_Put16(payload + 8, rate_ms);
       Gnss_Put32(payload + 10, 0x30210002UL); Gnss_Put16(payload + 14, 1U);
       Gnss_Put32(payload + 16, 0x20210003UL); payload[20] = 1U; length = 21U;
     }
   } else {
-    if (step < 3U) {
+    if (step != 2U) {
       s_link.expected_id = 0x01U; payload[0] = 0x01U;
       payload[1] = (step == 0U) ? 0x07U : ((step == 1U) ? 0x04U : 0x35U);
-      payload[3] = 1U; length = 8U; /* CFG-MSG UART1字段；不改变其它输出协议。 */
+      payload[3] = divisor; length = 8U; /* CFG-MSG UART1字段；不改变其它输出协议。 */
     } else {
       s_link.expected_id = 0x08U; Gnss_Put16(payload, rate_ms); Gnss_Put16(payload + 2, 1U); Gnss_Put16(payload + 4, 1U); length = 6U;
     }
@@ -1336,6 +1439,7 @@ static BSP_Status_t Gnss_SendConfiguration(uint32_t now)
  */
 static void Gnss_StartDetection(uint32_t now)
 {
+  s_link.rate_source = 0U; s_link.rate_streak = 0U;
   s_diag_work.state = GNSS_LINK_SCAN; s_diag_work.protocol = GNSS_PROTOCOL_UNKNOWN;
   s_diag_work.version_seen = 0U; s_diag_work.protocol_version_x100 = 0U;
   s_diag_work.config_confirmed = 0U; s_diag_work.config_step = 0U; s_diag_work.config_total = 0U;
@@ -1411,6 +1515,7 @@ static void Gnss_LinkStep(uint32_t now)
   if (s_diag_work.state == GNSS_LINK_VERSION) {
     if (s_diag_work.version_seen) {
       if (!s_diag_work.protocol_version_x100) { Gnss_Unconfirmed(now); return; }
+      s_link.rate_rejected = 0U;
       s_diag_work.state = GNSS_LINK_CONFIGURE; s_diag_work.config_total = 4U; s_diag_work.config_step = 0U;
       s_diag_work.config_confirmed = 0U; s_link.awaiting_ack = 0U; s_link.waiting_nav = 0U; s_link.attempts = 0U;
       s_link.tx_seen = 0U; s_link.stage_ms = now;
@@ -1439,7 +1544,7 @@ static void Gnss_LinkStep(uint32_t now)
     if (s_link.awaiting_ack) {
       if ((uint32_t)(now - s_link.last_tx_ms) < GNSS_ACK_WAIT_MS) { return; }
       s_diag_work.timeout_count++; s_link.awaiting_ack = 0U;
-      if (s_link.attempts >= 3U) { Gnss_Unconfirmed(now); return; }
+      if (s_link.attempts >= 3U) { Gnss_ConfigFailure(now); return; }
     }
     if (s_link.tx_seen && (uint32_t)(now - s_link.last_tx_ms) < GNSS_ACK_WAIT_MS) { return; }
     io = Gnss_SendConfiguration(now);

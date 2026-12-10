@@ -1836,6 +1836,59 @@ Px4Lite_Result_t Px4Lite_MavlinkTxInit(uint32_t now_ms)
   return PX4LITE_OK;
 }
 
+/** @brief 将测试报文中的 uint32 逐字节按小端写入，允许非对齐偏移。 */
+static void MavTx_LabPutU32(uint8_t *out, uint32_t value)
+{
+  MavTx_TunPutU16(out, (uint16_t)value);
+  MavTx_TunPutU16(out + 2U, (uint16_t)(value >> 16));
+}
+
+/**
+ * @brief 提交一帧定长的无签名 MAVLink2 测试包。调用者负责实验模式与轮次管理。
+ * @details 只借用 CommTask 独占的编码缓冲。先把用户区打包进 s_message，再复用 s_frame
+ *          生成串口帧。定点地址由 E22 消费，不作为 MAVLink 系统号或组件号。
+ */
+Px4Lite_Result_t Px4Lite_MavlinkSendLabTest(uint16_t target, uint8_t channel, uint16_t length,
+                                          uint32_t round_id, uint32_t sequence, uint32_t now_ms)
+{
+  mavlink_status_t tx;
+  mavlink_status_t *link;
+  Px4Lite_Result_t result;
+  uint8_t source, payload_length;
+  if ((target != 1U && target != 2U && target != UINT16_MAX) ||
+      (channel != 23U && channel != 26U && channel != 29U && channel != 32U) ||
+      (length != 32U && length != 64U && length != 96U && length != 128U)) { return PX4LITE_INVALID_PARAM; }
+  if (!s_tx_enabled) { return PX4LITE_NOT_READY; }
+  if (!Px4Lite_LoRaIsTxIdle()) { return PX4LITE_BUSY; }
+
+  /* 无签名 MAVLink2 头和校验共 12 字节，TUNNEL 固定字段再占 5 字节。
+     最短帧以非零长度收尾，长帧以非零填充收尾，避免协议裁掉尾部零字节。 */
+  payload_length = (uint8_t)(length - MAVLINK_NUM_NON_PAYLOAD_BYTES - 5U);
+  source = Px4Lite_IdentityGetMavlinkSystemId();
+  memset(s_frame, 0, MAVLINK_MSG_TUNNEL_FIELD_PAYLOAD_LEN);
+  s_frame[0] = source;
+  s_frame[1] = (uint8_t)target;
+  MavTx_LabPutU32(s_frame + 2U, round_id);
+  MavTx_LabPutU32(s_frame + 6U, sequence);
+  MavTx_LabPutU32(s_frame + 10U, now_ms);
+  s_frame[14] = (uint8_t)length;
+  memset(s_frame + 15U, 0xA5, payload_length - 15U);
+
+  /* 用独立的无签名编码状态试编，只在驱动接受后提交 LoRa 序号。 */
+  link = mavlink_get_channel_status(MAV_TX_LORA_CHANNEL);
+  memset(&tx, 0, sizeof(tx));
+  tx.current_tx_seq = link->current_tx_seq;
+  (void)mavlink_msg_tunnel_pack_status(source, PX4LITE_MAVLINK_COMPONENT_ID, &tx, &s_message,
+      0U, 0U, PX4LITE_LORA_TEST_TUNNEL_TYPE, payload_length, s_frame);
+  if (mavlink_msg_to_send_buffer(s_frame + 3U, &s_message) != length) { return PX4LITE_IO_ERROR; }
+  s_frame[0] = (uint8_t)(target >> 8);
+  s_frame[1] = (uint8_t)target;
+  s_frame[2] = channel;
+  result = Px4Lite_LoRaSend(s_frame, (uint16_t)(length + 3U));
+  if (result == PX4LITE_OK) { link->current_tx_seq = tx.current_tx_seq; }
+  return result;
+}
+
 /** @brief LoRa 只调度三项基础广播与当前实验组，RPi 独立目录保持原行为。 */
 Px4Lite_Result_t Px4Lite_MavlinkTxRun(uint32_t now_ms)
 {

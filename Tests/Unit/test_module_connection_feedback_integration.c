@@ -92,8 +92,10 @@ int main(void)
   Health(2900U);Health(3100U);
   LoRa(1U,3200U);Health(3200U);Health(3600U);
   before=s_io;Px4Lite_StartupToneNotifyRpiResult(1U);assert(s_io==before);
-  /* 插入双音先播放，随后才可开始原命令成功四音。 */
-  Sensor(3600U,1047U);Sensor(3680U,0U);Sensor(3720U,2093U);Sensor(3900U,0U);Sensor(4000U,0U);
+  /* 插入仅蓝青双闪，随后仍可开始原命令成功四音。 */
+  Sensor(3600U,0U);assert(s_rgb[1]==16U && s_rgb[2]==48U);
+  Sensor(3680U,0U);Sensor(3720U,0U);assert(s_rgb[1]==48U && s_rgb[2]==32U);
+  Sensor(3900U,0U);Sensor(4000U,0U);
   LoRa(0U,4000U);Health(4000U);
   Sensor(4010U,1568U);Sensor(4070U,0U);Sensor(4090U,1976U);Sensor(4150U,0U);
   Sensor(4170U,2349U);Sensor(4250U,0U);Sensor(4270U,3136U);
@@ -101,12 +103,14 @@ int main(void)
   Health(4300U);assert(s_frequency==3136U);
   Sensor(4430U,0U);before=s_io;Px4Lite_StartupToneNotifyRpiResult(0U);assert(s_io==before);
   Sensor(4530U,0U);
-  /* 拔出双音必须独立于原命令失败三音。 */
-  Sensor(4540U,2093U);Sensor(4680U,0U);Sensor(4740U,1047U);Sensor(4940U,0U);Sensor(5040U,0U);
+  /* 拔出仅橙色双闪，保留原命令失败三音。 */
+  Sensor(4540U,0U);assert(s_rgb[0]==12U && s_rgb[1]==4U && !s_rgb[2]);
+  Sensor(4680U,0U);Sensor(4740U,0U);assert(s_rgb[0]==12U && s_rgb[1]==4U && !s_rgb[2]);
+  Sensor(4940U,0U);Sensor(5040U,0U);
   Sensor(5050U,880U);Sensor(5170U,0U);Sensor(5210U,659U);Sensor(5350U,0U);
   Sensor(5390U,440U);Sensor(5610U,0U);Sensor(5710U,0U);
   assert(s_health_publications==s_alarm_updates && s_health_publications==s_recoveries);
   assert(s_health_publications>=7U);
-  puts("Module feedback integration: real Health enqueue-only / sensor owns sound+RGB / insert-success-remove-failure FIFO / original melodies preserved PASS");
+  puts("Module feedback integration: real Health enqueue-only / silent insert+remove RGB / command melodies preserved PASS");
   return 0;
 }

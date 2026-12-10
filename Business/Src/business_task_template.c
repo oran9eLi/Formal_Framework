@@ -1,10 +1,10 @@
 /**
  * @file business_task_template.c
- * @brief Business 层固定周期系统、采集和显示任务实现。
+ * @brief Business 层系统、采集和按绘制进度调度的显示任务。
  *
  * @details
  * Business 任务只通过应用数据接口消费 Framework 快照，不直接访问 BSP、Sensor
- * 或驱动私有变量。周期任务使用 `vTaskDelayUntil()` 保持固定周期。
+ * 或驱动私有变量。周期任务使用 `vTaskDelayUntil()` 推进节拍。
  */
 
 #include "business_task_template.h"
@@ -108,6 +108,7 @@ void Business_DisplayServiceTask(void *argument)
   TickType_t last_wake;
   uint32_t next_refresh_ms;
   uint8_t report_due = 0U;
+  uint8_t pending = 0U;
 
   (void)argument;
 
@@ -142,8 +143,10 @@ void Business_DisplayServiceTask(void *argument)
     result = Business_DisplayPollKey(now_ms);
     if ((result != BUSINESS_SERVICE_OK) && (result != BUSINESS_SERVICE_IDLE)) { Business_DisplayReportResult(result, now_ms); }
 
-    /* 数据快照仍按 200ms 常规节拍准备(重取 Framework 数据、更新 HMI 值)。 */
-    if (Business_TimeReached(now_ms, next_refresh_ms) != 0U) {
+    /* 优先画完上一批。持续繁忙时仍每200ms取新数据，错过的快照不补跑。 */
+    if (Business_TimeReached(now_ms, next_refresh_ms) &&
+        (!pending || (uint32_t)(now_ms - next_refresh_ms) >=
+                     BUSINESS_DISPLAY_MAX_SNAPSHOT_MS - BUSINESS_DISPLAY_REFRESH_PERIOD_MS)) {
       result = Business_DisplayPrepareSnapshot(now_ms);
       if (result != BUSINESS_SERVICE_OK) {
         Business_DisplayReportResult(result, now_ms);
@@ -152,9 +155,7 @@ void Business_DisplayServiceTask(void *argument)
       report_due      = 1U;
     }
 
-    /* lv_timer_handler(触摸读取 + 脏区增量渲染)必须每个 10ms 节拍都推进：否则触摸只在
-       200ms 数据节拍时被采样，滑块/按键严重不跟手(约 5Hz)。静止无脏区时开销极小，切页整页
-       重绘与预算化多步渲染同样逐拍完成;刷新结果保持原 200ms 节拍上报，出错即时上报。 */
+    /* 每轮推进LVGL输入及绘制。快照准备和触摸同样计入2ms软预算。 */
     {
       uint32_t preparation_us = App_RuntimeGetUs() - service_started_us;
       uint32_t remaining_us = (preparation_us < BUSINESS_DISPLAY_REFRESH_BUDGET_US) ?
@@ -178,7 +179,17 @@ void Business_DisplayServiceTask(void *argument)
       App_ReportDisplayRuntime(&runtime.display);
     }
     Business_StatusHeartbeat(BUSINESS_COMPONENT_DISPLAY);
-    vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(BUSINESS_DISPLAY_SERVICE_PERIOD_MS));
+    /* 触摸回调可能刚提交切页请求。超时后放弃已错过的节拍，至少让出一个tick。 */
+    pending = Business_DisplayNeedsImmediateRefresh();
+    {
+      TickType_t period = pdMS_TO_TICKS(pending ? BUSINESS_DISPLAY_BUSY_PERIOD_MS : BUSINESS_DISPLAY_SERVICE_PERIOD_MS);
+      TickType_t tick = xTaskGetTickCount();
+      if ((TickType_t)(tick - last_wake) >= period) {
+        last_wake = tick;
+        period = 1U;
+      }
+      vTaskDelayUntil(&last_wake, period);
+    }
   }
 #else
   (void)argument;

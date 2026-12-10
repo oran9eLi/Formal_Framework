@@ -10,6 +10,8 @@
 #include "display_gt911.h"
 #include "lvgl.h"
 
+#define LV_PORT_INDEV_READ_PERIOD_MS 10U /**< 只调整本触摸设备的采样周期，单位 ms。 */
+
 static lv_indev_drv_t s_indev_drv;
 static lv_indev_t *s_indev;
 static uint8_t s_registration_attempted;
@@ -62,11 +64,15 @@ uint8_t LvPortIndev_Init(void)
     s_indev_drv.type    = LV_INDEV_TYPE_POINTER;
     s_indev_drv.read_cb = LvPortIndev_Read;
     s_indev             = lv_indev_drv_register(&s_indev_drv);
+    /* 本版 LVGL 将输入定时器写回驱动。直接使用该句柄，避免误改显示刷新定时器。 */
+    if (s_indev && s_indev_drv.read_timer) {
+      lv_timer_set_period(s_indev_drv.read_timer, LV_PORT_INDEV_READ_PERIOD_MS);
+    }
   }
 
-  return (s_indev != 0) ? 1U : 0U;
+  return LvPortIndev_IsRegistered();
 }
 
-/** @brief 查询启动时输入设备注册结果，不分配资源。 */
+/** @brief 输入设备及其轮询定时器均创建成功才可用；部分失败时不重复分配。 */
 uint8_t LvPortIndev_IsRegistered(void)
-{ return (s_indev != 0) ? 1U : 0U; }
+{ return (s_indev && s_indev_drv.read_timer) ? 1U : 0U; }

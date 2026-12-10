@@ -19,7 +19,10 @@
 #include "task.h"
 #include <string.h>
 
-#if DEBUG_PERIODIC_SERVICE_ENABLE
+/* 轻量诊断复用已启用的控制台；不启用原帧缓存，也不改变其余报告器的派生开关。 */
+#define DEBUG_GNSS_LINK_ACTIVE (DEBUG_GNSS_LINK_MONITOR_ENABLE && PX4LITE_ENABLE_GNSS && DEBUG_CONSOLE_ENABLE)
+
+#if DEBUG_PERIODIC_SERVICE_ENABLE || DEBUG_GNSS_LINK_ACTIVE
 
 static void DebugService_Task(void *argument);
 
@@ -52,8 +55,12 @@ static Px4Lite_GnssRawFrame_t s_gnss_raw_frame;
 static uint32_t s_gnss_raw_last_sequence[PX4LITE_GNSS_RAW_SLOT_COUNT]; /**< 每槽最近输出序号。 */
 static uint8_t s_gnss_raw_seen[PX4LITE_GNSS_RAW_SLOT_COUNT]; /**< 每槽是否输出过，0序号合法。 */
 static uint8_t s_gnss_raw_next_slot; /**< 下次轮转起点，0..2。 */
+#endif
+
+#if DEBUG_GNSS_MONITOR_ENABLE || DEBUG_GNSS_LINK_ACTIVE
 /** @brief 静态框架副本避免给384word调试栈增加大结构；只由DebugTask访问。 */
 static Px4Lite_GnssDiagnostics_t s_gnss_link_diag;
+#if DEBUG_GNSS_MONITOR_ENABLE
 /** @brief 只保存会触发异常日志的前次事实，不因字节/有效帧正常增长反复打印。 */
 typedef struct {
   uint32_t uart_errors;     /**< UART错误累计次数。 */
@@ -72,10 +79,11 @@ typedef struct {
   uint8_t transport_available; /**< 前次BSP副本可用事实，0/1。 */
 } Debug_GnssLinkGate_t;
 static Debug_GnssLinkGate_t s_gnss_link_gate;
+#endif
 
 /**
- * @brief 在既有1秒GNSS门限内仅报告首次事实、状态变化或异常，仅读Framework副本。
- * @details 普通字节/帧递增不触发；无定位仍可报告接收进展。只在DebugTask格式化，
+ * @brief 轻量模式每秒输出两行；旧完整模式仅报告首次事实、状态变化或异常。
+ * @details 无定位仍可报告接收进展。只在DebugTask格式化，
  *          不访问BSP/HAL、不触发采集或恢复，关闭monitor不会改变生产数据路径。
  *          byte/frame以seen/age成对表示，seen=0时age=0不能解释成刚收到数据。
  *          age均为真实ms；rx为BSP/Driver累计字节，副本非同一原子时刻，差额不等同丢包。
@@ -87,8 +95,9 @@ static void DebugService_ReportGnssLink(void)
   uint32_t service_age=s_gnss_link_diag.available?Px4Lite_ElapsedMs(now_ms,s_gnss_link_diag.measured_ms):0U;
   uint32_t byte_age=s_gnss_link_diag.rx_seen?Px4Lite_ElapsedMs(now_ms,s_gnss_link_diag.last_rx_ms):0U;
   uint32_t frame_age=s_gnss_link_diag.frame_seen?Px4Lite_ElapsedMs(now_ms,s_gnss_link_diag.last_frame_ms):0U;
+#if DEBUG_GNSS_MONITOR_ENABLE
   uint8_t report;
-  if(!s_gnss_link_gate.seen && !s_gnss_link_diag.available && !s_gnss_link_diag.transport_available) { return; }
+  if(!DEBUG_GNSS_LINK_ACTIVE && !s_gnss_link_gate.seen && !s_gnss_link_diag.available && !s_gnss_link_diag.transport_available) { return; }
   report=(uint8_t)(!s_gnss_link_gate.seen || result!=s_gnss_link_gate.result ||
       s_gnss_link_diag.state!=s_gnss_link_gate.state || s_gnss_link_diag.protocol!=s_gnss_link_gate.protocol ||
       s_gnss_link_diag.initialized!=s_gnss_link_gate.initialized ||
@@ -113,7 +122,8 @@ static void DebugService_ReportGnssLink(void)
   s_gnss_link_gate.recoveries=s_gnss_link_diag.recoveries;
   s_gnss_link_gate.checksum_errors=s_gnss_link_diag.checksum_errors;
   s_gnss_link_gate.framing_resets=s_gnss_link_diag.framing_resets;
-  if(!report) { return; }
+  if(!DEBUG_GNSS_LINK_ACTIVE && !report) { return; }
+#endif
   DBG_PRINT("GNSS-LINK: rc=%d av=%u/%u st=%u p=%u svc=%lu age=%lu rx=%lu/%lu nmea=%lu ubx=%lu byte=%u/%lu frame=%u/%lu bad=%lu rst=%lu",
             (int)result,(unsigned int)s_gnss_link_diag.available,(unsigned int)s_gnss_link_diag.transport_available,
             (unsigned int)s_gnss_link_diag.state,(unsigned int)s_gnss_link_diag.protocol,
@@ -131,6 +141,9 @@ static void DebugService_ReportGnssLink(void)
             (unsigned long)s_gnss_link_diag.tx_failures,(unsigned long)s_gnss_link_diag.recoveries);
 }
 
+#endif
+
+#if DEBUG_GNSS_MONITOR_ENABLE
 /** @brief 给已复制线帧选用名称，不解码物理量或修改原字节。 */
 static const char *DebugService_GnssRawName(const Px4Lite_GnssRawFrame_t *frame)
 {
@@ -467,7 +480,7 @@ static void DebugService_Task(void *argument)
 #if DEBUG_STACK_MONITOR_ENABLE
   uint32_t last_stack_report_ms = 0U;
 #endif
-#if DEBUG_GNSS_MONITOR_ENABLE
+#if DEBUG_GNSS_MONITOR_ENABLE || DEBUG_GNSS_LINK_ACTIVE
   uint32_t last_gnss_report_ms = 0U;
 #endif
 #if DEBUG_IMU_MONITOR_ENABLE
@@ -515,9 +528,13 @@ static void DebugService_Task(void *argument)
     }
 #endif
 
-#if DEBUG_GNSS_MONITOR_ENABLE
+#if DEBUG_GNSS_MONITOR_ENABLE || DEBUG_GNSS_LINK_ACTIVE
     if ((uint32_t)(now_ms - last_gnss_report_ms) >= DEBUG_GNSS_REPORT_PERIOD_MS) {
+#if DEBUG_GNSS_MONITOR_ENABLE
       DebugService_ReportGnss(now_ms);
+#else
+      DebugService_ReportGnssLink();
+#endif
       last_gnss_report_ms = now_ms;
     }
 #endif
@@ -575,7 +592,7 @@ static void DebugService_Task(void *argument)
  */
 BaseType_t DebugService_CreateTask(void)
 {
-#if DEBUG_PERIODIC_SERVICE_ENABLE
+#if DEBUG_PERIODIC_SERVICE_ENABLE || DEBUG_GNSS_LINK_ACTIVE
   TaskHandle_t task_handle = 0;
 
   if (xTaskCreate(DebugService_Task, "debug", DEBUG_SERVICE_TASK_STACK_WORDS, 0, DEBUG_SERVICE_TASK_PRIORITY, &task_handle) != pdPASS) { return pdFAIL; }

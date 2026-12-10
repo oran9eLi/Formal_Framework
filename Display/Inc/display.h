@@ -309,7 +309,7 @@ Display_Result_t Display_SetHmiPage(Display_HmiPage_t page);
 Display_HmiPage_t Display_GetCurrentHmiPage(void);
 
 /**
- * @brief       查询是否有待处理的整页静态重绘(切页触发)
+ * @brief       查询是否有页面请求、未完成的布局、文字更新或脏区
  * @param       无
  * @retval      uint8_t: 非 0 表示需要尽快重绘当前页
  * @note        供显示任务在常规刷新周期之外立即触发一次刷新，缩短切页延迟

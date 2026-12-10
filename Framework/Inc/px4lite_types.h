@@ -209,6 +209,9 @@ typedef struct {
   uint8_t counts_source[PX4LITE_GNSS_COUNTS_COUNT]; /**< 四项计数来源，未知为NONE。 */
   uint32_t counts_update_ms[PX4LITE_GNSS_COUNTS_COUNT]; /**< 四项计数完整报告时刻，单位ms。 */
   uint8_t dop_solution_mask; /**< bit0..6标记该DOP来源导航解/同iTOW PVT成立，不能替代present/年龄。 */
+  uint8_t byte_seen;     /**< 已收到串口字节为1，时间0也有效。 */
+  uint8_t fast_stream;   /**< 已实测连续约200ms的同源导航状态间隔为1，独立于定位和配置应答。 */
+  uint32_t last_byte_ms; /**< 本次启用后最近收到串口字节的时刻，ms，含坏帧，不能续期定位或有效帧。 */
 } Px4Lite_SensorGnss_t;
 
 /**

@@ -17,6 +17,24 @@ static lv_disp_drv_t s_test_driver;
 static uint16_t s_pixels[800U*16U],s_gram[800U*480U];
 static uint32_t s_clock_us,s_calls,s_ready_calls;
 static uint8_t s_lcd_ready=1U;
+static lv_timer_t s_refresh_timer;
+static unsigned s_registrations;
+
+/** @brief 只记录真实端口初始化设置的定时器和单缓冲容量。 */
+Display_Ssd1963Result_t Display_Ssd1963_Init(void) { return DISPLAY_SSD1963_OK; }
+void lv_disp_draw_buf_init(lv_disp_draw_buf_t *buf, void *first, void *second, uint32_t count)
+{ assert(buf == &s_draw_buf && first == s_draw_buf_1 && !second && count == 800U * 16U); }
+void lv_disp_drv_init(lv_disp_drv_t *drv) { memset(drv, 0, sizeof(*drv)); }
+lv_disp_t *lv_disp_drv_register(lv_disp_drv_t *drv)
+{
+  assert(drv->refr_max_rows == 16U && drv->refr_continue_cb == LvPortDisp_Continue);
+  ++s_registrations;
+  return &s_test_disp;
+}
+lv_timer_t *_lv_disp_get_refr_timer(lv_disp_t *disp)
+{ assert(disp == &s_test_disp); return &s_refresh_timer; }
+void lv_timer_set_period(lv_timer_t *timer, uint32_t period)
+{ assert(timer == &s_refresh_timer); timer->period = period; }
 
 /** @brief 所有同步提交立即写到模拟屏幕，用于检出准备阶段的像素泄露。 */
 void Display_Ssd1963_FlushPixels(uint16_t x,uint16_t y,uint16_t width,uint16_t height,const uint16_t *pixels)
@@ -132,6 +150,8 @@ static void TestHudOnlyBufferCapacity(void)
 /** @brief 验证呈现边界和其他区域生产路径，不将主机零写入当成物理TE同步。 */
 int main(void)
 {
+  assert(LvPortDisp_Init() && LvPortDisp_Init());
+  assert(s_registrations == 1U && s_refresh_timer.period == 5U);
   TestCompleteAndOtherRegion();TestMixedAreaAndMissingRows();TestFailedBatchSuppression();TestAbortAndOrdinaryPath();
   TestHudOnlyBufferCapacity();
   puts("HUD frame port: precommit GRAM unchanged / queue fence / other areas / full pixels / abort / overflow PASS");

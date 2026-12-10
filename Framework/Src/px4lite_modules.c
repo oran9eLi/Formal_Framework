@@ -46,6 +46,14 @@ static uint32_t s_experiment_local_open; /**< 临界区保护的本地开启请�
 static uint32_t s_experiment_restarted; /**< 本次启动中曾恢复服务，用于选择重新开启的超时起点。 */
 static uint8_t s_experiment_imu_reset; /**< estimator 下一轮撤销停采前的估计值。 */
 static uint32_t s_gnss_sequence;
+#if PX4LITE_ENABLE_GNSS
+/** @brief sensor提供本次启用的串口活动，Health只读，受模块状态临界区保护。 */
+static struct {
+  uint32_t last_byte_ms; /**< 最近任意串口字节时刻，不能替代合法帧。 */
+  uint8_t byte_seen;     /**< 时间戳有效，0ms也允许。 */
+  uint8_t fast;          /**< 最近合法帧携带的实测快档标志。 */
+} s_gnss_link;
+#endif
 static uint32_t s_imu_sequence;
 static uint32_t s_baro_sequence;
 #if PX4LITE_ENABLE_BATTERY
@@ -75,12 +83,28 @@ static uint8_t s_remoteid_present_prev; /**< PC8 上一拍在位状态，0xFF �
 #if PX4LITE_ENABLE_LORA
 static uint8_t s_lora_link_reset_pending; /**< 1 表示链路已复位且等待重新可用，避免每周期重复复位。 */
 #endif
-static uint32_t s_last_imu_work_ms;
+#if PX4LITE_ENABLE_IMU
+/** @brief 采集任务独占，供现场调试器和映射文件核对读数延迟及空读。 */
+static volatile struct {
+  uint32_t last_attempt_ms; /**< 最近一次读请求的任务时刻。 */
+  uint32_t longest_interval_ms; /**< 两次尝试的最长间隔。 */
+  uint32_t delayed_attempts; /**< 两次尝试相隔至少两个计划节拍的次数。 */
+  uint32_t no_sample; /**< 适配器未交付新样本的次数，含启动门控。 */
+  uint8_t started; /**< 区分尚未读与 0 ms 时刻。 */
+} s_imu_read_timing;
+#endif
 static uint32_t s_last_baro_work_ms;
 static uint8_t s_baro_work_started; /**< 是否已发出首个气压测量许可，避免 0 ms 哨兵冲突。 */
 static Px4Lite_AttitudeState_t s_attitude_state;
 static uint8_t s_attitude_action_request; /**< 临界区保护的单槽请求；估计任务唯一消费者。 */
 static Px4Lite_AttitudeStatus_t s_attitude_status; /**< 临界区发布的操作快照。 */
+static Px4Lite_ImuLabState_t s_lab_measurement; /**< 估计任务唯一写入，按需旁路统计，无额外 FIFO。 */
+static Px4Lite_ImuLabRequest_t s_lab_command; /**< 显示任务发出的单槽请求。 */
+static uint32_t s_lab_command_ms; /**< 请求时刻，避免计入延迟处理期间的旧样本。 */
+static uint32_t s_lab_seen_ms; /**< 最后一次读取时间，停止查看时关闭闲置教学计算。 */
+static uint8_t s_lab_pending, s_lab_writing, s_lab_visible; /**< 排队、写入中、近期有读者。 */
+/** @brief 一次估计周期的旁路处理策略，手动停止以请求时刻划分同批样本。 */
+typedef enum { LAB_SKIP, LAB_FEED, LAB_STOP_AT_TIME, LAB_RECORD_STOP_AT_TIME } ImuLabCycle_t;
 
 /**
  * @brief 根据定位类型、卫星数和 HDOP 计算有限范围 GNSS 质量分。
@@ -159,6 +183,7 @@ static const Px4Lite_ModuleId_t s_connection_feedback_ids[] = {
 };
 /** @brief 单模块连接边沿观察器；由Health唯一写入，所有时间均为真实毫秒。 */
 typedef struct {
+  uint32_t candidate_rx_ms; /**< GNSS恢复候选的首帧时刻，避免仅一条孤立应答触发恢复音。 */
   uint32_t candidate_since_ms; /**< 最近一致候选开始时刻，单位ms，允许从0开始和自然回绕。 */
   uint8_t initialized; /**< 已由明确状态建立静默基线为1。 */
   uint8_t connected; /**< 最近确认可用为1，确认不可用为0，不代表物理插拔结论。 */
@@ -186,6 +211,9 @@ static void Px4Lite_ConnectionFeedbackReset(uint32_t now_ms)
 static uint8_t Px4Lite_ConnectionFeedbackFact(const Px4Lite_ModuleStatus_t *status, uint8_t *connected)
 {
   Px4Lite_State_t state = status->state;
+  /* 有字节但协议已失效不证明插拔，不靠损坏的数据报恢复。 */
+  if (status->module_id == PX4LITE_MODULE_GNSS && state == PX4LITE_STATE_OFFLINE &&
+      status->fault_code == PX4LITE_FAULT_SENSOR_INVALID) { return 0U; }
   if ((state == PX4LITE_STATE_UNINITIALIZED) || (state == PX4LITE_STATE_STARTING) ||
       (state == PX4LITE_STATE_DISABLED)) { return 0U; }
   if ((state == PX4LITE_STATE_OFFLINE) || (state == PX4LITE_STATE_FAILED)) {
@@ -254,10 +282,14 @@ static void Px4Lite_ConnectionFeedbackObserve(const Px4Lite_ModuleStatus_t *stat
     }
     if (!observer->candidate_pending || observer->candidate != connected) {
       observer->candidate = connected;
+      observer->candidate_rx_ms = item->last_rx_ms;
       observer->candidate_since_ms = now_ms;
       observer->candidate_pending = 1U;
       continue;
     }
+    /* 第一帧立即恢复图标，提示音须再看到独立收数。孤立应答或3秒一帧不反复报插入。 */
+    if (id == PX4LITE_MODULE_GNSS && connected &&
+        Px4Lite_ElapsedMs(item->last_rx_ms, observer->candidate_rx_ms) < PX4LITE_HEALTH_PERIOD_MS) { continue; }
     if ((uint32_t)(now_ms - observer->candidate_since_ms) >= PX4LITE_MODULE_FEEDBACK_STABLE_MS) {
       observer->connected = connected;
       observer->candidate_pending = 0U;
@@ -345,6 +377,7 @@ Px4Lite_Result_t Px4Lite_ModuleExperimentRequest(Px4Lite_ModuleId_t id, uint8_t 
         if (id == PX4LITE_MODULE_GNSS) { discard_gnss = 1U; }
         if (id == PX4LITE_MODULE_IMU) {
           s_experiment_imu_reset = 1U;
+          s_lab_pending = 0U;
           s_attitude_action_request = 0U;
           s_attitude_status.measurement_valid = 0U;
         }
@@ -498,6 +531,9 @@ Px4Lite_Result_t Px4Lite_ModulesInit(void)
 
   s_status_version       = 1U;
   s_gnss_sequence        = 0U;
+#if PX4LITE_ENABLE_GNSS
+  memset(&s_gnss_link, 0, sizeof(s_gnss_link));
+#endif
   s_imu_sequence         = 0U;
   s_baro_sequence        = 0U;
 #if PX4LITE_ENABLE_BATTERY
@@ -505,7 +541,9 @@ Px4Lite_Result_t Px4Lite_ModulesInit(void)
 #endif
   s_navigation_sequence  = 0U;
   s_health_sequence      = 0U;
-  s_last_imu_work_ms     = 0U;
+#if PX4LITE_ENABLE_IMU
+  memset((void *)&s_imu_read_timing, 0, sizeof(s_imu_read_timing));
+#endif
   s_last_baro_work_ms    = 0U;
   s_baro_work_started    = 0U;
   s_start_ms             = Px4Lite_PlatformGetMs();
@@ -800,11 +838,20 @@ void Px4Lite_SensorWorkRun(uint32_t now_ms)
   if (Px4Lite_ModuleExperimentTake(PX4LITE_MODULE_GNSS) != 0U) {
     uint8_t enabled = Px4Lite_ModuleExperimentEnabled(PX4LITE_MODULE_GNSS);
     Px4Lite_Result_t transition = Px4Lite_GnssSetExperimentEnabled(enabled);
+    taskENTER_CRITICAL();
+    memset(&s_gnss_link, 0, sizeof(s_gnss_link));
+    taskEXIT_CRITICAL();
     if (enabled != 0U) { Px4Lite_PublishInitState(PX4LITE_MODULE_GNSS, transition, now_ms); }
   }
   if (Px4Lite_ModuleExperimentEnabled(PX4LITE_MODULE_GNSS) != 0U) {
     memset(&gnss, 0, sizeof(gnss));
     result = Px4Lite_GnssRead(&gnss);
+    if (result != PX4LITE_OK && gnss.byte_seen) {
+      taskENTER_CRITICAL();
+      s_gnss_link.byte_seen = 1U;
+      s_gnss_link.last_byte_ms = gnss.last_byte_ms;
+      taskEXIT_CRITICAL();
+    }
   }
 
   if (result == PX4LITE_OK) {
@@ -819,6 +866,9 @@ void Px4Lite_SensorWorkRun(uint32_t now_ms)
     Px4Lite_PublishGnss(&gnss);
 
     taskENTER_CRITICAL();
+    s_gnss_link.fast = gnss.fast_stream;
+    s_gnss_link.byte_seen = gnss.byte_seen;
+    s_gnss_link.last_byte_ms = gnss.last_byte_ms;
     s_status[PX4LITE_MODULE_GNSS].last_rx_ms         = gnss.last_rx_ms;
     s_status[PX4LITE_MODULE_GNSS].consecutive_errors = 0U;
     if (s_status[PX4LITE_MODULE_GNSS].consecutive_valid < 65535U) { s_status[PX4LITE_MODULE_GNSS].consecutive_valid++; }
@@ -835,19 +885,27 @@ void Px4Lite_SensorWorkRun(uint32_t now_ms)
 #if PX4LITE_ENABLE_IMU
   if (Px4Lite_ModuleExperimentTake(PX4LITE_MODULE_IMU) != 0U) {
     if (Px4Lite_ModuleExperimentEnabled(PX4LITE_MODULE_IMU) != 0U) {
-      s_last_imu_work_ms = 0U;
+      s_imu_read_timing.started = 0U;
       (void)Px4Lite_ImuModuleInit();
     } else {
       Px4Lite_Bmi088UplinkInvalidate();
     }
   }
-  if ((Px4Lite_ModuleExperimentEnabled(PX4LITE_MODULE_IMU) != 0U) &&
-      ((s_last_imu_work_ms == 0U) || ((uint32_t)(now_ms - s_last_imu_work_ms) >= PX4LITE_IMU_WORK_PERIOD_MS))) {
+  /* 10 ms 固定截止时刻由 SensorTask 的 work item 管理，迟到一轮不改变下一轮计划。 */
+  if (Px4Lite_ModuleExperimentEnabled(PX4LITE_MODULE_IMU) != 0U) {
     /** @brief sensor所有者的IMU采集暂存，PushImu同步复制到FIFO及latest槽。 */
     static Px4Lite_SensorImu_t imu;
     Px4Lite_Result_t result;
 
-    s_last_imu_work_ms = now_ms;
+    if (s_imu_read_timing.started) {
+      uint32_t interval_ms = now_ms - s_imu_read_timing.last_attempt_ms;
+      if (interval_ms > s_imu_read_timing.longest_interval_ms) {
+        s_imu_read_timing.longest_interval_ms = interval_ms;
+      }
+      if (interval_ms >= 2U * PX4LITE_SENSOR_WORK_PERIOD_MS) { s_imu_read_timing.delayed_attempts++; }
+    }
+    s_imu_read_timing.started = 1U;
+    s_imu_read_timing.last_attempt_ms = now_ms;
     memset(&imu, 0, sizeof(imu));
     result = Px4Lite_ImuRead(&imu);
     if (result == PX4LITE_OK) {
@@ -871,6 +929,8 @@ void Px4Lite_SensorWorkRun(uint32_t now_ms)
       Px4Lite_SetStatus(PX4LITE_MODULE_IMU, PX4LITE_STATE_ONLINE, PX4LITE_FAULT_NONE, now_ms);
     } else if (result == PX4LITE_IO_ERROR) {
       Px4Lite_RecordSensorIoError(PX4LITE_MODULE_IMU, now_ms);
+    } else if (result == PX4LITE_IDLE) {
+      s_imu_read_timing.no_sample++;
     }
   }
 #endif
@@ -938,6 +998,8 @@ Px4Lite_Result_t Px4Lite_EstimatorInit(void)
   s_navigation_last_fix = 0U;
   memset(s_navigation_attitude_cache, 0, sizeof(s_navigation_attitude_cache));
   Px4Lite_AttitudeInit(&s_attitude_state);
+  Px4Lite_ImuLabInit(&s_lab_measurement);
+  s_lab_pending = s_lab_writing = s_lab_visible = 0U;
   s_attitude_action_request = 0U;
   memset(&s_attitude_status, 0, sizeof(s_attitude_status));
   Px4Lite_SetStatus(PX4LITE_MODULE_ESTIMATOR, PX4LITE_STATE_ONLINE, PX4LITE_FAULT_NONE, Px4Lite_PlatformGetMs());
@@ -954,15 +1016,18 @@ Px4Lite_Result_t Px4Lite_RequestAttitudeLevelCalibration(void)
 Px4Lite_Result_t Px4Lite_RequestAttitudeAction(Px4Lite_AttitudeAction_t action)
 {
   uint32_t now_ms = Px4Lite_PlatformGetMs();
-  if ((action < PX4LITE_ATTITUDE_ACTION_BIAS) || (action > PX4LITE_ATTITUDE_ACTION_RESTORE)) { return PX4LITE_INVALID_PARAM; }
+  if ((action < PX4LITE_ATTITUDE_ACTION_BIAS) || (action > PX4LITE_ATTITUDE_ACTION_MODE)) { return PX4LITE_INVALID_PARAM; }
   taskENTER_CRITICAL();
-  if ((s_attitude_action_request != 0U) || (s_attitude_status.phase == PX4LITE_ATTITUDE_REQUESTED) ||
+  if (((action == PX4LITE_ATTITUDE_ACTION_MODE || action == PX4LITE_ATTITUDE_ACTION_BIAS) &&
+       (s_lab_pending || s_lab_writing || s_attitude_status.bias_locked)) ||
+      (s_attitude_action_request != 0U) || (s_attitude_status.phase == PX4LITE_ATTITUDE_REQUESTED) ||
       (s_attitude_status.phase == PX4LITE_ATTITUDE_WAIT_STILL) || (s_attitude_status.phase == PX4LITE_ATTITUDE_COLLECTING)) {
     taskEXIT_CRITICAL();
     Px4Lite_AttitudeLogRejected(action, PX4LITE_BUSY, now_ms);
     return PX4LITE_BUSY;
   }
   if (((s_experiment_display.disabled_mask & MODULE_BIT(PX4LITE_MODULE_IMU)) != 0U) ||
+      (action == PX4LITE_ATTITUDE_ACTION_BIAS && s_attitude_status.bias_mode == PX4LITE_BIAS_OFF) ||
       (s_attitude_status.measurement_valid == 0U) ||
       ((uint32_t)(now_ms - s_attitude_status.last_sample_ms) > PX4LITE_IMU_MAX_AGE_MS)) {
     taskEXIT_CRITICAL();
@@ -986,6 +1051,122 @@ Px4Lite_Result_t Px4Lite_CopyAttitudeStatus(Px4Lite_AttitudeStatus_t *out)
   return PX4LITE_OK;
 }
 
+/** @brief 只复制请求。启停和参数在估计任务串行生效，不占用姿态操作槽。 */
+Px4Lite_Result_t Px4Lite_RequestImuLab(const Px4Lite_ImuLabRequest_t *request)
+{
+  Px4Lite_Result_t result = PX4LITE_OK;
+  uint32_t now;
+  if (!request || request->action > IMULAB_RECORD_CLEAR) { return PX4LITE_INVALID_PARAM; }
+  now = Px4Lite_PlatformGetMs();
+  taskENTER_CRITICAL();
+  if (!PX4LITE_ENABLE_IMU || s_experiment_imu_reset ||
+      (s_experiment_display.disabled_mask & MODULE_BIT(PX4LITE_MODULE_IMU))) {
+    result = PX4LITE_NOT_READY;
+  } else if ((request->action == IMULAB_LATCH || request->action == IMULAB_START ||
+              request->action == IMULAB_RECORD) &&
+             (s_lab_writing || s_attitude_status.phase == PX4LITE_ATTITUDE_WAIT_STILL ||
+              s_attitude_status.phase == PX4LITE_ATTITUDE_COLLECTING ||
+              (s_attitude_status.phase == PX4LITE_ATTITUDE_REQUESTED &&
+               (s_attitude_status.action == PX4LITE_ATTITUDE_ACTION_BIAS ||
+                s_attitude_status.action == PX4LITE_ATTITUDE_ACTION_MODE)))) {
+    result = PX4LITE_BUSY;
+  } else if ((request->action == IMULAB_LATCH || request->action == IMULAB_START ||
+              request->action == IMULAB_RECORD) && !s_attitude_status.measurement_valid) {
+    result = PX4LITE_NOT_READY;
+  } else if (s_lab_pending) {
+    result = PX4LITE_BUSY;
+  } else {
+    s_lab_command = *request;
+    s_lab_command_ms = now;
+    s_lab_pending = 1U;
+  }
+  taskEXIT_CRITICAL();
+  return result;
+}
+
+/** @brief 读者只取当前一组。短时暂停任务切换，不屏蔽采样和串口中断。 */
+Px4Lite_Result_t Px4Lite_CopyImuLab(uint8_t group, Px4Lite_ImuLabView_t *out, uint32_t now_ms)
+{
+  Px4Lite_Result_t result;
+  if (!out || group >= IMULAB_GROUPS) { return PX4LITE_INVALID_PARAM; }
+  vTaskSuspendAll();
+  if (!PX4LITE_ENABLE_IMU || s_experiment_imu_reset ||
+      (s_experiment_display.disabled_mask & MODULE_BIT(PX4LITE_MODULE_IMU))) {
+    result = PX4LITE_NOT_READY;
+  } else if (s_lab_writing) {
+    result = PX4LITE_BUSY;
+  } else {
+    s_lab_visible = 1U;
+    s_lab_seen_ms = now_ms;
+    result = Px4Lite_ImuLabRead(&s_lab_measurement, group, out, now_ms);
+    out->pending = s_lab_pending;
+  }
+  (void)xTaskResumeAll();
+  return result;
+}
+
+/** @brief 每次复制一条已经完成的记录，接收者无需为十条数据重复预留空间。 */
+Px4Lite_Result_t Px4Lite_CopyImuRecord(uint8_t index, Px4Lite_ImuLabFrame_t *out)
+{
+  Px4Lite_Result_t result;
+  if (!out || index >= IMULAB_RECORD_CAPACITY) { return PX4LITE_INVALID_PARAM; }
+  vTaskSuspendAll();
+  if (!PX4LITE_ENABLE_IMU || s_experiment_imu_reset ||
+      (s_experiment_display.disabled_mask & MODULE_BIT(PX4LITE_MODULE_IMU))) {
+    result = PX4LITE_NOT_READY;
+  } else if (s_lab_writing) {
+    result = PX4LITE_BUSY;
+  } else {
+    result = Px4Lite_ImuLabRecord(&s_lab_measurement, index, out);
+  }
+  (void)xTaskResumeAll();
+  return result;
+}
+
+/** @brief 估计周期开始时取一次命令。停止命令在消费截止时刻之前的在途样本后生效。 */
+static ImuLabCycle_t ImuLab_BeginCycle(uint32_t now, uint8_t reset, uint32_t *stop_ms)
+{
+  Px4Lite_ImuLabRequest_t request;
+  uint8_t pending;
+  uint32_t requested;
+  taskENTER_CRITICAL();
+  s_lab_writing = 1U;
+  pending = s_lab_pending;
+  request = s_lab_command;
+  requested = s_lab_command_ms;
+  /* 一轮只能取八帧。停止指令保留原截止时刻，直到这一时刻以前的帧全部处理完。 */
+  if (reset || (request.action != IMULAB_STOP && request.action != IMULAB_RECORD_STOP)) {
+    s_lab_pending = 0U;
+  }
+  if (s_lab_visible && (uint32_t)(now - s_lab_seen_ms) > 1500U) { s_lab_visible = 0U; }
+  taskEXIT_CRITICAL();
+  /* 常规超时在消费后判定，避免调度抖动时把 FIFO 内有效的到期样本提前判作断流。 */
+  if (reset) { Px4Lite_ImuLabService(&s_lab_measurement, now, 1U); }
+  if (pending && !reset) {
+    if (request.action == IMULAB_STOP || request.action == IMULAB_RECORD_STOP) {
+      *stop_ms = requested;
+      return request.action == IMULAB_STOP ? LAB_STOP_AT_TIME : LAB_RECORD_STOP_AT_TIME;
+    }
+    (void)Px4Lite_ImuLabCommand(&s_lab_measurement, &request, requested);
+    return LAB_FEED;
+  }
+  return (s_lab_visible || s_lab_measurement.latch_pending ||
+          s_lab_measurement.record_phase == IMULAB_WAIT || s_lab_measurement.record_phase == IMULAB_RUNNING ||
+          s_lab_measurement.phase == IMULAB_WAIT || s_lab_measurement.phase == IMULAB_RUNNING) ? LAB_FEED : LAB_SKIP;
+}
+
+/** @brief 按请求只终止记录或统计，后续样本仍向其他消费者提供。 */
+static void ImuLab_StopAt(ImuLabCycle_t mode, uint32_t stop_ms)
+{
+  static const Px4Lite_ImuLabRequest_t stop = {IMULAB_STOP, 0U, 0U, 0U, 0U, 0U};
+  static const Px4Lite_ImuLabRequest_t stop_records = {IMULAB_RECORD_STOP, 0U, 0U, 0U, 0U, 0U};
+  (void)Px4Lite_ImuLabCommand(&s_lab_measurement,
+                             mode == LAB_RECORD_STOP_AT_TIME ? &stop_records : &stop, stop_ms);
+  taskENTER_CRITICAL();
+  s_lab_pending = 0U;
+  taskEXIT_CRITICAL();
+}
+
 /**
  * @brief 消费姿态操作和 IMU FIFO，结合新鲜 GNSS 发布测量 Navigation 快照。
  */
@@ -1000,6 +1181,8 @@ void Px4Lite_EstimatorRun(uint32_t now_ms)
   uint8_t imu_pop_count      = 0U;
   uint8_t requested_action;
   uint8_t reset_imu;
+  ImuLabCycle_t lab_mode;
+  uint32_t lab_stop_ms = 0U;
   int32_t roll_deg100        = 0;
   int32_t pitch_deg100       = 0;
   int32_t yaw_deg100         = 0;
@@ -1010,6 +1193,8 @@ void Px4Lite_EstimatorRun(uint32_t now_ms)
   memset(&navigation, 0, sizeof(navigation));
 
   taskENTER_CRITICAL();
+  /* 相邻两类请求共享写入屏障，防止取出单槽命令到发布状态之间交叉进入。 */
+  s_lab_writing = 1U;
   requested_action = s_attitude_action_request;
   s_attitude_action_request = 0U;
   reset_imu = s_experiment_imu_reset;
@@ -1023,6 +1208,7 @@ void Px4Lite_EstimatorRun(uint32_t now_ms)
     (void)Px4Lite_AttitudeRequest(&s_attitude_state, (Px4Lite_AttitudeAction_t)requested_action, now_ms);
   }
   Px4Lite_AttitudeService(&s_attitude_state, now_ms);
+  lab_mode = ImuLab_BeginCycle(now_ms, reset_imu, &lab_stop_ms);
 
   if (Px4Lite_CopyGnss(&gnss) == PX4LITE_OK) {
     /* 每个测量域独立判新鲜；GSV/GSA 或 RMC 不得替 GGA 坐标续期。 */
@@ -1064,6 +1250,14 @@ void Px4Lite_EstimatorRun(uint32_t now_ms)
     imu_pop_count++;
     if ((imu.header.valid != 0U) && (Px4Lite_IsFresh(&imu.header, now_ms, PX4LITE_IMU_MAX_AGE_MS) != 0U) && (Px4Lite_AttitudeUpdate(&s_attitude_state, &imu, &roll_deg100, &pitch_deg100, &yaw_deg100) == PX4LITE_OK)) {
       attitude_updated                 = 1U;
+      if (lab_mode != LAB_SKIP && !reset_imu) {
+        if ((lab_mode == LAB_STOP_AT_TIME || lab_mode == LAB_RECORD_STOP_AT_TIME) &&
+            (int32_t)(imu.header.sample_time_ms - lab_stop_ms) > 0) {
+          ImuLab_StopAt(lab_mode, lab_stop_ms);
+          lab_mode = LAB_FEED;
+        }
+        Px4Lite_ImuLabPush(&s_lab_measurement, &imu, &s_attitude_state);
+      }
       roll_rate_dps100                 = imu.gyro_mdps[0] / 10;
       pitch_rate_dps100                = imu.gyro_mdps[1] / 10;
       yaw_rate_dps100                  = imu.gyro_mdps[2] / 10;
@@ -1071,8 +1265,20 @@ void Px4Lite_EstimatorRun(uint32_t now_ms)
     }
   }
 
+  if (imu_pop_count < 8U) {
+    if (lab_mode == LAB_STOP_AT_TIME || lab_mode == LAB_RECORD_STOP_AT_TIME) { ImuLab_StopAt(lab_mode, lab_stop_ms); }
+    Px4Lite_ImuLabService(&s_lab_measurement, now_ms, 0U);
+  }
+  /* 按实际采集状态保护整段延时、统计和记录。已完成的 Hold 是独立副本。 */
+  s_attitude_state.operation.bias_locked = (uint8_t)(s_lab_measurement.latch_pending ||
+      s_lab_measurement.phase == IMULAB_WAIT || s_lab_measurement.phase == IMULAB_RUNNING ||
+      s_lab_measurement.record_phase == IMULAB_WAIT || s_lab_measurement.record_phase == IMULAB_RUNNING);
+  if (attitude_updated && !reset_imu && !s_attitude_state.auto_attempted) {
+    Px4Lite_AttitudeStartAuto(&s_attitude_state, now_ms);
+  }
   Px4Lite_AttitudeService(&s_attitude_state, now_ms);
   taskENTER_CRITICAL();
+  s_lab_writing = 0U;
   /* 新请求可能在本周期处理中到达；留到下一周期消费，不能用旧阶段覆盖 REQUESTED。 */
   if (s_attitude_action_request == 0U) { s_attitude_status = s_attitude_state.operation; }
   taskEXIT_CRITICAL();
@@ -1157,8 +1363,16 @@ void Px4Lite_HealthRun(uint32_t now_ms)
     uint32_t start_ms = (s_experiment_restarted & MODULE_BIT(PX4LITE_MODULE_GNSS)) != 0U ? gnss->state_since_ms : s_start_ms;
     uint32_t elapsed = Px4Lite_ElapsedMs(now_ms, has_rx ? gnss->last_rx_ms : start_ms);
     uint32_t limit = has_rx ? PX4LITE_GNSS_OFFLINE_MS : PX4LITE_GNSS_INSERT_CHECK_MS;
-    if (gnss->state != PX4LITE_STATE_DISABLED && gnss->state != PX4LITE_STATE_FAILED && elapsed > limit) {
-      Px4Lite_SetStatusLocked(PX4LITE_MODULE_GNSS, PX4LITE_STATE_OFFLINE, PX4LITE_FAULT_SENSOR_OFFLINE, now_ms);
+    uint8_t fast = s_gnss_link.fast;
+    uint32_t byte_age = Px4Lite_ElapsedMs(now_ms, s_gnss_link.last_byte_ms);
+    /* 有效协议帧和串口电气活动分开计时。坏帧不能给健康、定位或授时续期。
+       已离线后继续复核字节静默，保证最后一帧损坏再拔出也能由黄转红。 */
+    if (fast) { limit = PX4LITE_GNSS_FAST_OFFLINE_MS; }
+    if (gnss->state != PX4LITE_STATE_DISABLED && gnss->state != PX4LITE_STATE_FAILED &&
+        (gnss->state == PX4LITE_STATE_OFFLINE || (fast ? elapsed >= limit : elapsed > limit))) {
+      uint8_t raw_active = (uint8_t)(s_gnss_link.byte_seen && (fast ? byte_age < limit : byte_age <= limit));
+      Px4Lite_SetStatusLocked(PX4LITE_MODULE_GNSS, PX4LITE_STATE_OFFLINE,
+                              raw_active ? PX4LITE_FAULT_SENSOR_INVALID : PX4LITE_FAULT_SENSOR_OFFLINE, now_ms);
     }
   }
 #endif
@@ -1535,15 +1749,17 @@ void Px4Lite_CommWorkRun(uint32_t now_ms)
 #if PX4LITE_ENABLE_LORA
   Px4Lite_LoRaApplyExperimentTransition(now_ms);
   if (Px4Lite_ModuleExperimentEnabled(PX4LITE_MODULE_LORA) != 0U) {
-    Px4Lite_Result_t result = Px4Lite_LoRaService(now_ms);
+    Px4Lite_Result_t result;
     Px4Lite_Result_t rx_result;
+    Px4Lite_LoraLabBeforeService();
+    result = Px4Lite_LoRaService(now_ms);
     Px4Lite_LoraLabRun(now_ms);
     rx_result = Px4Lite_MavlinkRxRun(now_ms);
     Px4Lite_RemoteDiscoveryRun(now_ms);
     if ((rx_result != PX4LITE_OK) && (rx_result != PX4LITE_IDLE) && (rx_result != PX4LITE_NOT_READY)) { result = rx_result; }
     if ((result == PX4LITE_OK) || (result == PX4LITE_BUSY)) {
       /* LoRa 正常半双工等待也应推进 TX 调度，由发送器复核 DMA 空闲。 */
-      Px4Lite_Result_t tx_result = Px4Lite_MavlinkTxRun(now_ms);
+      Px4Lite_Result_t tx_result = Px4Lite_LoraLabDispatch(now_ms);
       if ((tx_result != PX4LITE_OK) && (tx_result != PX4LITE_IDLE) && (tx_result != PX4LITE_NOT_READY) &&
           (tx_result != PX4LITE_STALE) && (tx_result != PX4LITE_BUSY)) { result = tx_result; }
     }

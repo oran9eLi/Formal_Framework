@@ -8,6 +8,8 @@
 
 ## 当前定位
 
+R120 新增 [LoRa 专项实验](Tools/LoRaLab/使用说明.md)。从 `Comm → Experiment → Lab >` 进入。普通教学组、静默与专项发射互斥，专项结束后点 Normal 恢复普通广播。原有 21 dBm 功率限制继续生效。
+
 - MCU 平台：STM32F407ZGT6 / STM32F407ZGTx
 - 开发栈：HAL + FreeRTOS + ARMCC 5.06
 - 工程入口：Keil MDK-ARM v5
@@ -94,7 +96,7 @@ Core -> Business -> Framework -> Platform Adapter -> Driver -> BSP -> HAL
 | `comm` | 10 ms | LoRa RX 和 MAVLink TX 调度 |
 | `biz_system` | 1000 ms | 启动日志、注册表轮询、系统业务状态 |
 | `biz_acq` | 200 ms | 导航快照复制、EventBus 分发、本机状态事件观察 |
-| `biz_display` | 10 ms | 触摸优先、预算化 LCD 刷新 |
+| `biz_display` | 空闲 10 ms，续绘 5 ms | 触摸轮询 10 ms，绘制软预算 2 ms，快照间隔 100～200 ms |
 | `debug` | 100 ms | 周期诊断和任务监控，不纳入看门狗集合 |
 | `storage` | 50 ms | SD CSV 日志记录，注册表登记，低优先级阻塞 I/O |
 
@@ -126,7 +128,7 @@ App_GetCommStats(&comm);
 | Framework topic / registry / health | 已形成模块生命周期、latest-value topic / FIFO、基础健康状态和恢复框架 |
 | Business API / EventBus | 应用只读快照边界已建立，业务层通过统一 API 获取导航、环境、电源、状态和告警数据 |
 | Display | 传感器数据显示、状态显示和业务刷新链路已完成 |
-| LoRa / MAVLink | LoRa 遥测发送链路已完成，按低速链路预算发送 MAVLink 遥测消息 |
+| LoRa / MAVLink | LoRa 实验发送和基础广播须有有效读回且发射功率不超过 21 dBm，超限时保留接收和配置。见[发送限制与模块静音](Development_Guide/Change_History/2026-12-07_LoRa功率限制与模块插拔静音.md) |
 | Debug / Log 显示 | 调试日志、状态日志和运行信息显示链路已完成 |
 | Storage | SD CSV 日志存储链路已完成，数据记录和错误记录通过存储服务落盘 |
 | Alarm / Command | 保留接口和扩展位置，不能视为完整业务闭环 |

@@ -121,7 +121,7 @@ static uint8_t s_feedback_kind = PX4LITE_FEEDBACK_NONE; /**< 当前或最近事�
 static uint8_t s_feedback_rgb_override; /**< RGB启用时的临时结果提示占用事实。 */
 static uint8_t s_feedback_lit; /**< 当前相位要求点亮时为1；独立于蜂鸣器输出故障。 */
 #if PX4LITE_ENABLE_MODULE_CONNECTION_FEEDBACK
-/** @brief 模块插入两音分别用蓝/青色，通道不超过48。 */
+/** @brief 模块连接的两次闪灯分别用蓝/青色，通道不超过48。 */
 static const uint8_t s_feedback_connected_colors[2][3] = {
   {0U,16U,48U},{0U,48U,32U}
 };
@@ -136,13 +136,13 @@ static const RpiFeedbackPhase_t s_feedback_failure[] = {
 };
 #endif
 #if PX4LITE_ENABLE_MODULE_CONNECTION_FEEDBACK
-/** @brief 用户选定的插入双音，300ms旋律与间隙，另加尾静音。 */
+/** @brief 模块恢复只闪灯，保留原亮、灭、亮、灭四相位时长。 */
 static const RpiFeedbackPhase_t s_feedback_connected[] = {
-  {1047U,80U},{0U,40U},{2093U,180U},{0U,PX4LITE_RPI_FEEDBACK_TAIL_MS}
+  {0U,80U},{0U,40U},{0U,180U},{0U,PX4LITE_RPI_FEEDBACK_TAIL_MS}
 };
-/** @brief 用户选定的拔出双音，400ms旋律与间隙，另加尾静音。 */
+/** @brief 模块中断只闪灯，持续时间及间隙独立于命令结果。 */
 static const RpiFeedbackPhase_t s_feedback_disconnected[] = {
-  {2093U,140U},{0U,60U},{1047U,200U},{0U,PX4LITE_RPI_FEEDBACK_TAIL_MS}
+  {0U,140U},{0U,60U},{0U,200U},{0U,PX4LITE_RPI_FEEDBACK_TAIL_MS}
 };
 #endif
 
@@ -259,7 +259,7 @@ static void StartupRgb_Run(uint32_t now_ms)
           red=color[0];green=color[1];blue=color[2];break;
         }
         case PX4LITE_FEEDBACK_MODULE_DISCONNECTED:
-          red=12U;green=4U;break; /* 双音随低亮橙色闪烁，与命令失败暗红区分。 */
+          red=12U;green=4U;break; /* 低亮橙色双闪，与命令失败暗红区分。 */
 #endif
         default:break;
       }
@@ -786,16 +786,24 @@ static uint8_t CnsTone_Run(uint32_t now_us,uint32_t now_ms)
 #endif
 
 #if STARTUP_FEEDBACK_ENABLED
-/** @brief 事件输出使用共用蜂鸣器恢复，但只更新事件自己的错误事实。 */
+/** @brief 模块连接边沿只占用灯光，不写蜂鸣器，也不打断已有背景音。 */
+static uint8_t Feedback_IsModule(uint8_t kind)
+{
+  return (uint8_t)(kind==PX4LITE_FEEDBACK_MODULE_CONNECTED || kind==PX4LITE_FEEDBACK_MODULE_DISCONNECTED);
+}
+
+/** @brief 仅命令事件使用共用蜂鸣器恢复，模块灯效连结束相位也不写静音。 */
 static void Feedback_SetFrequency(uint16_t frequency_hz,uint32_t now_ms)
 {
   uint8_t failed;
-  Px4Lite_Result_t result=StartupBuzzer_Apply(frequency_hz,now_ms,&failed);
+  Px4Lite_Result_t result;
+  if(Feedback_IsModule(s_feedback_kind)) { return; }
+  result=StartupBuzzer_Apply(frequency_hz,now_ms,&failed);
   if(result!=PX4LITE_IDLE) { s_feedback_buzzer_result=result; }
   if(failed) { s_feedback_buzzer_errors++; }
 }
 
-/** @brief 用事件类别选择固定旋律；数组仅在对应独立功能开启时保留。 */
+/** @brief 用事件类别选择固定提示相位；数组仅在对应独立功能开启时保留。 */
 static const RpiFeedbackPhase_t *Feedback_GetPhases(uint8_t kind,uint8_t *count)
 {
   switch(kind) {
@@ -864,7 +872,8 @@ static void Feedback_Run(uint32_t now_us,uint32_t now_ms)
   }
 #if STARTUP_RGB_SERVICE_ENABLED
   s_feedback_rgb_override=1U;
-  s_feedback_lit=(uint8_t)(phases[s_feedback_phase].frequency_hz!=0U);
+  s_feedback_lit=Feedback_IsModule(s_feedback_kind) ? (uint8_t)((s_feedback_phase & 1U)==0U) :
+      (uint8_t)(phases[s_feedback_phase].frequency_hz!=0U);
 #endif
   Feedback_SetFrequency(phases[s_feedback_phase].frequency_hz,now_ms);
 }
@@ -939,7 +948,7 @@ static uint8_t MotorMusic_Account(uint32_t now_us)
   return previous;
 }
 
-/** @brief 启动音、当前事件及已排队事件均优先于背景，事件间不插入短音乐。 */
+/** @brief 启动音及命令旋律优先于背景；模块灯效期间背景曲继续按原门控推进。 */
 static uint8_t MotorMusic_ForegroundBusy(void)
 {
 #if PX4LITE_ENABLE_STARTUP_TONE
@@ -948,6 +957,7 @@ static uint8_t MotorMusic_ForegroundBusy(void)
 #if STARTUP_FEEDBACK_ENABLED
   {
     uint8_t pending;
+    if(Feedback_IsModule(s_feedback_kind)) { return 0U; }
     taskENTER_CRITICAL();pending=s_feedback_pending;taskEXIT_CRITICAL();
     if(s_feedback_active || pending) { return 1U; }
   }

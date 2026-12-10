@@ -1,13 +1,20 @@
 /**
  * @file test_gnss_link_debug.c
- * @brief 真实Debug报告器及Framework转换的GNSS异常日志门控、长度和关闭路径回归。
+ * @brief 验证轻量周期报告、完整监控的异常门控、长度和关闭路径。
  * @details 只注入已缓存的Driver/BSP事实，不运行传感器采集、总线或恢复。
  */
+#if !defined(DEBUG_GNSS_LINK_MONITOR_ENABLE) && !defined(DEBUG_GNSS_MONITOR_ENABLE) && !defined(TEST_RAW_MONITOR_DISABLED)
+#define TEST_DEFAULT_LINK_CONFIG 1
+#endif
 #define main ExistingRawDebugMain
 #include "test_gnss_raw_debug.c"
 #undef main
 
-#if DEBUG_GNSS_MONITOR_ENABLE && PX4LITE_ENABLE_GNSS
+#if defined(TEST_DEFAULT_LINK_CONFIG) && (!DEBUG_GNSS_LINK_MONITOR_ENABLE || DEBUG_GNSS_MONITOR_ENABLE || DEBUG_GNSS_BSP_MONITOR_ENABLE)
+#error Default diagnosis must use only GNSS link counters
+#endif
+
+#if (DEBUG_GNSS_MONITOR_ENABLE && PX4LITE_ENABLE_GNSS) || DEBUG_GNSS_LINK_ACTIVE
 static unsigned s_largest_link_line;
 /** @brief 模拟新鲜诊断缓存；零点/有效位遵循生产转换，测量topic仍不可用。 */
 static void Live(void)
@@ -20,7 +27,9 @@ static void Live(void)
   s_link_driver_source.state=GNSS_LINK_RECEIVING;s_link_driver_source.protocol=GNSS_PROTOCOL_UBX;
   s_link_transport_source.initialized=1U;s_link_transport_source.baud_bps=115200U;
   s_link_transport_source.rx_bytes=1000U;s_link_transport_source.ndtr=24U;
+#if DEBUG_GNSS_MONITOR_ENABLE
   s_expected_destination=s_gnss_raw_frame.bytes;
+#endif
 }
 /** @brief 一次门控命中恰好两行，前缀和串口256B上限留出真实DBG前缀及CRLF。 */
 static void TwoLines(void)
@@ -36,6 +45,32 @@ static void TwoLines(void)
   }
   assert(s_driver_calls==0U);
 }
+#if DEBUG_GNSS_LINK_ACTIVE
+/** @brief 真实100ms循环中健康、无数据、链路异常均每秒报告，禁用原帧、位置和时间输出。 */
+static void TestPeriodicLinkOnly(void)
+{
+  unsigned i;
+  Live();
+  s_clock=0U;s_link_follow_clock=1U;
+  s_link_transport_source.uart_errors=1U;s_link_transport_source.dma_errors=2U;
+  s_link_transport_source.rx_drop_bytes=3U;s_link_transport_source.recoveries=4U;
+  if(setjmp(s_task_exit)==0) { DebugService_Task(NULL); }
+  assert(s_clock==2300U && s_lines==4U && s_link_driver_copies==2U && s_link_transport_copies==2U);
+  for(i=0U;i<4U;i+=2U) {
+    assert(!strncmp(s_output[i],"GNSS-LINK: ",11U) && !strncmp(s_output[i+1U],"GNSS-IO: ",9U));
+    assert(strstr(s_output[i],"byte=1/0 frame=1/0"));
+    assert(strstr(s_output[i+1U],"uart=1 dma=2 drop=3 txfail=0 rec=4"));
+    assert(!strstr(s_output[i],"lat=") && !strstr(s_output[i],"lon="));
+  }
+  assert(strstr(s_output[0],"rx=1010/910") && strstr(s_output[2],"rx=1020/920"));
+  assert(!s_driver_calls);
+  Reset();DebugService_ReportGnssLink();TwoLines();assert(strstr(s_output[0],"av=0/0"));
+  Live();s_clock=3100U;s_link_driver_source.measured_ms=s_clock;s_link_driver_source.last_rx_ms=3090U;
+  s_link_driver_source.checksum_errors=5U;
+  DebugService_ReportGnssLink();TwoLines();
+  assert(strstr(s_output[0],"byte=1/10 frame=1/2100 bad=5"));
+}
+#else
 /** @brief 正常字节/帧/服务计数增长及TX忙切换不触发重复报告，不因无定位topic抹事实。 */
 static void TestFirstAndHealthyProgress(void)
 {
@@ -124,18 +159,26 @@ static void TestExistingTaskCadence(void)
   assert(links==1U && io==1U && s_link_driver_copies==2U && s_link_transport_copies==2U && s_clock==2300U);
 }
 #endif
+#endif
 
 /** @brief 同一用例支持monitor关闭/GNSS禁用，确认不增加硬件采集或任何链路日志。 */
 int main(void)
 {
   assert(ExistingRawDebugMain()==0);
-#if DEBUG_GNSS_MONITOR_ENABLE && PX4LITE_ENABLE_GNSS
+#if DEBUG_GNSS_LINK_ACTIVE
+  assert(s_task_creations==1U);
+  TestPeriodicLinkOnly();
+  puts("GNSS periodic Debug: 1Hz read-only counters / no raw frames or positions / missing and invalid frames PASS");
+#elif DEBUG_GNSS_MONITOR_ENABLE && PX4LITE_ENABLE_GNSS
   TestFirstAndHealthyProgress();TestTransitionsAndFaultCounters();TestStaleAndAgeBoundaries();
   TestAvailabilityAndMaximumLength();TestExistingTaskCadence();
   printf("GNSS link Debug maximum line including prefix/CRLF: %u/256 bytes\n",s_largest_link_line);
   puts("GNSS link Debug: state/error/age gate / 256B bounds / static read-only snapshot / existing cadence PASS");
 #else
   Reset();assert(DebugService_CreateTask()==pdPASS);
+#if !DEBUG_GNSS_MONITOR_ENABLE
+  assert(!s_task_creations);
+#endif
   assert(!s_link_driver_copies && !s_link_transport_copies && !s_driver_calls && !s_lines);
   puts("GNSS link Debug disabled: no driver/hardware copies or link lines PASS");
 #endif

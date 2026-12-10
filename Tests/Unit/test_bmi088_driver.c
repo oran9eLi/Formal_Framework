@@ -408,7 +408,11 @@ static void CheckPartialAndClockWrap(void)
   Feed(300U, 1U); assert(Step() == BMI088_RESULT_OK);
   assert(Sensor_BMI088_CopySnapshot(&after) == BMI088_RESULT_OK && after.rx_sequence == before.rx_sequence + 1U);
   calls = model_io;
-  assert(Sensor_BMI088_Service(model_now + 1U) == BMI088_RESULT_NO_DATA && model_io == calls);
+  assert(Sensor_BMI088_Service(model_now + 1U) == BMI088_RESULT_NO_DATA && model_io == calls + 1U);
+  /* 上轮晚 1 ms，下一次固定节拍只相隔 9 ms。已准备好的真实新帧仍应读出。 */
+  Feed(350U, 1U);
+  assert(Sensor_BMI088_Service(model_now + 9U) == BMI088_RESULT_OK);
+  assert(Sensor_BMI088_CopySnapshot(&after) == BMI088_RESULT_OK && after.sample_time_ms == model_now + 9U);
   model_now = 0xFFFFFFF8U;
   Feed(400U, 1U); assert(Sensor_BMI088_Service(model_now) == BMI088_RESULT_OK);
   Feed(500U, 1U); assert(Step() == BMI088_RESULT_OK);

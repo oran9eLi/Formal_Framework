@@ -6,6 +6,7 @@
  * 启动一次性创建控件和样式。切页只复用平铺控件，禁止清屏销毁/重建和隐式控制操作。
  */
 #include "display_lvgl.h"
+#include "lora_tx_power.h"
 #include "business_template_config.h"
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
 #include "display_observation.h"
@@ -35,13 +36,16 @@
 #define HZ_PITCH_SIGN 1.0f
 #define HZ_YAW_SIGN 1.0f
 #define HZ_YAW_OFFSET_DEG 0.0f
-/** @brief 仅姿态页圆圈请求20Hz新画面；准备受2ms软预算约束，整帧另作有界集中提交。 */
-#define DISPLAY_LVGL_HUD_PERIOD_MS 50U
+/** @brief 圆圈最多请求 25 Hz。沿用 2 ms 软预算，在途帧完成前不积压新帧。 */
+#define DISPLAY_LVGL_HUD_PERIOD_MS 40U
 #define DISPLAY_LVGL_VALUE_TEXT_LEN 32U
 #define UI_LABEL_COUNT 48U
 #define UI_BUTTON_COUNT 16U
 #define UI_NAV_COUNT ((uint8_t)(DISPLAY_HMI_PAGE_ALARM - DISPLAY_HMI_PAGE_SELF_CHECK + 1U))
 #define UI_STATUS_COUNT 12U
+#define UI_GNSS_STATUS_PERIOD_MS 50U  /**< 自检页仅轮询 GNSS 状态，单位 ms。 */
+#define UI_STATUS_PERIOD_MS 250U      /**< 其余自检项读取间隔，状态不变时不重绘，单位 ms。 */
+#define UI_DIAGNOSTICS_PERIOD_MS 1000U /**< 诊断页资源统计间隔，单位 ms。 */
 #define UI_ALARM_CAP 16U
 #define UI_TEXT_SLOT_COUNT (UI_LABEL_COUNT + UI_BUTTON_COUNT)
 #define UI_ALARM_SUMMARY_ROW 8U
@@ -83,7 +87,8 @@ typedef enum {
   UI_ACTION_OBSERVE_GROUP, UI_ACTION_OBSERVE_FIELD, UI_ACTION_OBSERVE_INTERVAL,
   UI_ACTION_OBSERVE_RUN, UI_ACTION_OBSERVE_FREEZE, UI_ACTION_OBSERVE_REF, UI_ACTION_RECORD_RUN, UI_ACTION_RECORD_INTERVAL,
   UI_ACTION_MOTOR_LOCK,
-  UI_ACTION_MODULE_OPEN
+  UI_ACTION_MODULE_OPEN, UI_ACTION_RADIO_VIEW, UI_ACTION_RADIO_SETTING, UI_ACTION_RADIO_COMMAND,
+  UI_ACTION_IMU_VIEW, UI_ACTION_IMU_TOOL
 } UiAction_t;
 /** @brief 固定按钮描述；参数仅由显示任务修改。 */
 typedef struct {
@@ -196,6 +201,7 @@ static uint8_t s_comm_view,s_comm_draft_ready,s_comm_interval_index=1U,s_comm_ch
 static uint8_t s_comm_node=1U;
 static Px4Lite_LabData_t s_comm_data=PX4LITE_LAB_ATTITUDE;
 static Px4Lite_LabSnapshot_t s_comm_state;
+static uint8_t s_comm_tx_blocked; /**< 仅用于实验页按钮外观，发射前由会话和驱动独立复核。 */
 static const uint32_t s_comm_intervals[4]={1000U,2000U,5000U,10000U};
 static const uint8_t s_comm_channels[4]={23U,26U,29U,32U};
 static uint32_t s_next_comm_ms;
@@ -209,12 +215,69 @@ static Display_HmiPage_t s_requested_page = DISPLAY_HMI_PAGE_SELF_CHECK;
 static Display_HmiPage_t s_primary_page = DISPLAY_HMI_PAGE_SELF_CHECK;
 static Display_HmiPage_t s_nav_highlight = DISPLAY_HMI_PAGE_LOGO; /**< 已着色的底栏入口，LOGO 表示无选中项。 */
 static uint32_t s_last_tick_ms, s_next_status_ms;
+static uint32_t s_next_gnss_status_ms; /**< 自检页 GNSS 状态的下一次读取时刻，单位 ms。 */
 
 /** @brief 通信页的本机统计入口和总视图数。 */
 enum { UI_COMM_EXPERIMENT, UI_COMM_CONFIG, UI_COMM_LOCAL, UI_COMM_VIEW_COUNT };
 
+/** @brief 专项页复用通信工作区；只在明确点击命令时申请改变无线模式。 */
+enum { UI_RADIO_CLOSED, UI_RADIO_RUN, UI_RADIO_SETUP };
+enum { UI_RADIO_TARGET, UI_RADIO_PROFILE, UI_RADIO_LENGTH, UI_RADIO_INTERVAL, UI_RADIO_COUNT };
+static uint8_t s_radio_view, s_radio_target, s_radio_profile;
+static uint8_t s_radio_length = 2U, s_radio_interval = 1U, s_radio_count = 2U;
+static const uint16_t s_radio_targets[] = {1U, 2U, 0xFFFFU};
+static const char * const s_radio_names[] = {"A (1)", "B (2)", "Broadcast FFFF"};
+static const char * const s_radio_profiles[] = {"Baseline", "LBT", "Air 4.8", "Packet 64"};
+static const uint16_t s_radio_lengths[] = {32U, 64U, 96U, 128U};
+static const struct {
+  uint16_t frames;
+  const char *label;
+} s_radio_counts[] = {{10U,"10"}, {50U,"50"}, {100U,"100"}, {0U,"Continuous"}};
+static uint16_t s_radio_disabled; /**< 工作区中本次已禁用的按钮位图，布局时清零。 */
+static Px4Lite_Result_t s_radio_feedback;
+static uint32_t s_radio_feedback_until_ms;
+
 /** @brief 详情页按此顺序轮换数据组，返回入口仍由主页面决定。 */
 enum { UI_DETAILS_IMU, UI_DETAILS_GNSS, UI_DETAILS_POWER, UI_DETAILS_MOTOR, UI_DETAILS_COUNT };
+
+/** @brief IMU 详情内切换通用工具；切页只改变视图，不中止后台测量。 */
+enum {
+  UI_IMU_CLOSED, UI_IMU_DATA, UI_IMU_ANGLES, UI_IMU_STATS,
+  UI_IMU_RECORDS, UI_IMU_SETUP, UI_IMU_REVIEW, UI_IMU_REVIEW_ANGLES, UI_IMU_CONFIRM
+};
+/** @brief 仅显示侧的字段、时长、延时草稿；其余按钮直接使用教学命令编号。 */
+enum {
+  UI_IMU_GROUP = 16, UI_IMU_TIME, UI_IMU_DELAY, UI_IMU_DEFAULT,
+  UI_IMU_FIELD, UI_IMU_PREV_PAGE, UI_IMU_NEXT_PAGE, UI_IMU_SELECT, UI_IMU_SAVE_ONE,
+  UI_IMU_REC_DELAY, UI_IMU_INTERVAL, UI_IMU_SAMPLES, UI_IMU_PREV, UI_IMU_NEXT
+};
+enum { UI_RECORD_ROWS = 5, UI_RECORD_TEXT = 44, UI_RECORD_CELL = 28 };
+static const uint8_t s_record_intervals[] = {1U, 2U, 5U, 10U, 15U, 30U, 60U};
+static const char * const s_record_gap_labels[] = {
+  "Every 1s", "Every 2s", "Every 5s", "Every 10s", "Every 15s", "Every 30s", "Every 60s"
+};
+static const char * const s_record_count_labels[] = {
+  "Count 1", "Count 2", "Count 3", "Count 4", "Count 5",
+  "Count 6", "Count 7", "Count 8", "Count 9", "Count 10"
+};
+static uint8_t s_record_field, s_record_selected, s_record_first_cell; /**< 表格字段、零基行号、复用标签首槽。 */
+static uint8_t s_record_delay, s_record_interval, s_record_samples = 1U; /**< 记录计划独立于统计与保持。 */
+static uint8_t s_record_rendered; /**< 已展示记录数；255 表示切页、选行或切字段后待重绘。 */
+static uint16_t s_imu_disabled; /**< 复用按钮禁用位；只在状态变化时重绘。 */
+static const uint8_t s_imu_delays[] = {0U, 3U, 5U, 10U};
+static const uint8_t s_imu_times[] = {0U, 5U, 10U, 30U, 60U, 180U};
+static const char * const s_imu_delay_text[] = {"Delay 0s", "Delay 3s", "Delay 5s", "Delay 10s"};
+static const char * const s_imu_time_text[] = {"Manual", "Time 5s", "Time 10s", "Time 30s", "Time 60s", "Time 180s"};
+static uint8_t s_imu_view;
+static uint8_t s_bias_disabled; /**< 姿态主页 BIAS 禁用状态，页面重建时从按钮默认状态开始。 */
+static uint8_t s_imu_delay_index, s_imu_time_index = 2U, s_imu_group;
+static uint8_t s_imu_notice;
+static uint32_t s_imu_notice_until_ms;
+static Px4Lite_ImuLabView_t s_imu_lab; /**< 显示任务独占一组快照，锁存和统计使用不同的时基。 */
+static void UiImuClick(const UiButton_t *button);
+static void UiImuLayout(void);
+static void UiImuRefresh(void);
+static uint8_t UiImuParent(void);
 
 /** @brief 树莓派模块与本机主页面的映射，保留原有页面编号。 */
 static const struct {
@@ -433,12 +496,18 @@ static void UiControlFeedback(Display_Result_t result)
 static void Display_LvglUpdateAlarms(void);
 static void Display_LvglUpdateModules(void);
 static void Display_LvglUpdateExperimentModule(Px4Lite_ModuleId_t module);
-static void UiUpdateSelfCheckIndicator(uint8_t index);
+static void UiRefreshSelfCheck(uint32_t now_ms);
 static void Display_LvglUpdateComm(void);
 /** @brief UI 请求只提交应用队列，不直接操作 UART 或 Flash。 */
 static void UiLabRequest(Px4Lite_LabOperation_t operation)
 {
   Px4Lite_LabRequest_t request;
+  if ((operation == PX4LITE_LAB_SEND || operation == PX4LITE_LAB_START) &&
+      (s_comm_state.test.mode != PX4LITE_LAB_MODE_NORMAL ||
+       !Lora_TxPowerAllowed(s_comm_state.radio.channel_known, s_comm_state.radio.tx_power_dbm))) {
+    s_content_pending = 1U;
+    return;
+  }
   memset(&request,0,sizeof(request)); request.operation=operation; request.data=s_comm_data;
   request.interval_ms=s_comm_intervals[s_comm_interval_index]; request.node_id=s_comm_node;
   request.channel=s_comm_channels[s_comm_channel_index];
@@ -508,6 +577,45 @@ static void Display_LvglFormatCoordinate(char *text, int32_t raw)
   (void)snprintf(text, DISPLAY_LVGL_VALUE_TEXT_LEN, "%s%lu.%07lu", sign, (unsigned long)(abs_value / 10000000U), (unsigned long)(abs_value % 10000000U));
 }
 
+/** @brief 模式名称由发布值确定，历史帧用采样时自己的值。 */
+static const char *UiBiasName(uint8_t mode)
+{
+  return mode == PX4LITE_BIAS_AUTO ? "AUTO" : (mode == PX4LITE_BIAS_OFF ? "OFF" :
+         (mode == PX4LITE_BIAS_MANUAL ? "MANUAL" : "N/A"));
+}
+
+/** @brief 校准进行中及尚未处理的切换，禁止再请求改变偏置。 */
+static uint8_t UiBiasCalibrating(const App_AttitudeStatus_t *st)
+{
+  return (uint8_t)(st->auto_calibrating || (st->phase == PX4LITE_ATTITUDE_REQUESTED &&
+                   (st->action == PX4LITE_ATTITUDE_ACTION_BIAS || st->action == PX4LITE_ATTITUDE_ACTION_MODE)) ||
+                   st->phase == PX4LITE_ATTITUDE_WAIT_STILL || st->phase == PX4LITE_ATTITUDE_COLLECTING);
+}
+
+/** @brief 校准和模式切换由 Framework 再次核对；此处只控制触摸可用性。 */
+static uint8_t UiBiasBlocked(const App_AttitudeStatus_t *st, uint8_t change_mode)
+{
+  return (uint8_t)(!st->measurement_valid || st->bias_locked || st->phase == PX4LITE_ATTITUDE_REQUESTED ||
+                   UiBiasCalibrating(st) || (!change_mode && st->bias_mode == PX4LITE_BIAS_OFF));
+}
+
+/** @brief 仅在本机操作入口重查已发布状态。ZERO 和 RESTORE 沿用原请求语义。 */
+static void UiAttitudeClick(Px4Lite_AttitudeAction_t action)
+{
+  if (action == PX4LITE_ATTITUDE_ACTION_BIAS || action == PX4LITE_ATTITUDE_ACTION_MODE) {
+    App_AttitudeStatus_t st;
+    uint8_t change = (uint8_t)(action == PX4LITE_ATTITUDE_ACTION_MODE);
+    if (s_layout_stage || s_layout_requested || s_page_change_requested || UiExperimentPageClosed() ||
+        (change ? (s_current_lvgl_page != DISPLAY_HMI_PAGE_DETAILS || s_imu_view != UI_IMU_DATA) :
+                  (s_current_lvgl_page != DISPLAY_HMI_PAGE_AIRCRAFT))) { return; }
+    if (App_CopyAttitudeStatus(&st) != PX4LITE_OK || UiBiasBlocked(&st, change)) {
+      UiControlFeedback(DISPLAY_NOT_READY);
+      return;
+    }
+  }
+  UiControlFeedback(Display_RequestAttitudeAction(action));
+}
+
 /** @brief 格式化姿态请求所属状态机的实际进度。 */
 static void Display_LvglFormatAttitudePhase(char *text, uint32_t phase)
 {
@@ -528,6 +636,8 @@ static void Display_LvglFormatAttitudePhase(char *text, uint32_t phase)
       (void)snprintf(text, DISPLAY_LVGL_VALUE_TEXT_LEN, "BIAS complete"); /* 零偏校准成功 */
     } else if (action == PX4LITE_ATTITUDE_ACTION_ZERO) {
       (void)snprintf(text, DISPLAY_LVGL_VALUE_TEXT_LEN, "ZERO complete"); /* 已设相对零位 */
+    } else if (action == PX4LITE_ATTITUDE_ACTION_MODE) {
+      (void)snprintf(text, DISPLAY_LVGL_VALUE_TEXT_LEN, "Bias mode changed");
     } else {
       (void)snprintf(text, DISPLAY_LVGL_VALUE_TEXT_LEN, "RESTORE complete"); /* 已恢复原基准 */
     }
@@ -1005,6 +1115,8 @@ static void Display_LvglHorizonDrawCb(lv_event_t *e)
     float half = ((ladder[i] % 10) == 0) ? 18.0f : 11.0f;
     float gap = 12.0f;
 
+    /* 仅提交与本条带相交的梯线，包含短划线缺口、取整和抗锯齿边缘。 */
+    if (dc->clip_area && (my + 22.0f < dc->clip_area->y1 || my - 22.0f > dc->clip_area->y2)) { continue; }
     ldsc.width = ((ladder[i] % 10) == 0) ? 2 : 1;
     pa.x = (lv_coord_t)(mx - (tx * half));
     pa.y = (lv_coord_t)(my - (ty * half));
@@ -1066,9 +1178,14 @@ static void Display_LvglHorizonDrawCb(lv_event_t *e)
     for (d = 0; d < 360; d = (int16_t)(d + 10)) {
       float tlen = ((d % 30) == 0) ? 9.0f : 5.0f;
 
+      /* 刻度最长 9 px。被剔除时仍推进方向，保持原有角度序列。 */
+      pa.y = (lv_coord_t)((float)cy + (dyy * (float)r_co));
+      if (dc->clip_area && (pa.y + 13 < dc->clip_area->y1 || pa.y - 13 > dc->clip_area->y2)) {
+        Display_LvglHudNextTick(&dxx,&dyy);
+        continue;
+      }
       tdsc.width = ((d % 90) == 0) ? 2 : 1;
       pa.x = (lv_coord_t)((float)cx + (dxx * (float)r_co));
-      pa.y = (lv_coord_t)((float)cy + (dyy * (float)r_co));
       pb.x = (lv_coord_t)((float)cx + (dxx * ((float)r_co - tlen)));
       pb.y = (lv_coord_t)((float)cy + (dyy * ((float)r_co - tlen)));
       lv_draw_line(dc, &tdsc, &pa, &pb);
@@ -1086,6 +1203,7 @@ static void Display_LvglHorizonDrawCb(lv_event_t *e)
       lv_coord_t ly = (lv_coord_t)((float)cy + (card_y * r_mid));
       lv_area_t la;
 
+      if (dc->clip_area && (ly + 12 < dc->clip_area->y1 || ly - 12 > dc->clip_area->y2)) { continue; }
       txtdsc.color = (card_deg[c] == 0) ? lv_color_hex(attitude_valid ? 0xF2C14E : 0x909090) : lv_color_hex(attitude_valid ? 0xDCE8F2 : 0x808080);
       la.x1 = (lv_coord_t)(lx - 8);
       la.y1 = (lv_coord_t)(ly - 9);
@@ -1096,7 +1214,7 @@ static void Display_LvglHorizonDrawCb(lv_event_t *e)
   }
 
   /* 顶部固定航向指针：指向罗盘当前航向位（航向朝上） */
-  {
+  if (!dc->clip_area || (cy - r_ci + 5 >= dc->clip_area->y1 && cy - r_co - 2 <= dc->clip_area->y2)) {
     lv_draw_rect_dsc_t tdsc;
     lv_point_t tri[3];
     lv_draw_rect_dsc_init(&tdsc);
@@ -1112,7 +1230,7 @@ static void Display_LvglHorizonDrawCb(lv_event_t *e)
   }
 
   /* 固定飞机符号：黄色双翼 + 翼端下折 + 中心点 */
-  {
+  if (!dc->clip_area || (cy + 13 >= dc->clip_area->y1 && cy - 5 <= dc->clip_area->y2)) {
     lv_draw_rect_dsc_t ddsc;
     lv_area_t da;
     lv_draw_line_dsc_init(&ldsc);
@@ -1491,11 +1609,13 @@ static void UiApplyExperimentDisplay(const App_ModuleExperimentDisplay_t *snapsh
   s_module_experiment = *snapshot;
   if (changed != 0U) {
     UiInvalidateExperimentValues(changed);
+    if (changed & (1UL << PX4LITE_MODULE_IMU)) { s_imu_view = UI_IMU_CLOSED; }
     if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SELF_CHECK &&
         (changed & UI_MODULE_OPEN_MASK & UI_SELF_CHECK_MODULE_LINKS) != 0U) {
       s_layout_requested = 1U;
     }
     if ((changed & (1UL << UiExperimentPageModule())) != 0U) {
+      if (s_current_lvgl_page == DISPLAY_HMI_PAGE_HIDDEN) { s_radio_view = UI_RADIO_CLOSED; }
       s_layout_requested = 1U;
       s_observation_frozen = 0U;
       if (s_current_lvgl_page == DISPLAY_HMI_PAGE_AIRCRAFT) {
@@ -1515,11 +1635,77 @@ static void UiApplyExperimentDisplay(const App_ModuleExperimentDisplay_t *snapsh
     if (s_experiment_pages[i].module == snapshot->page_module) {
       s_observation_frozen = 0U;
       s_page_change_requested = 0U;
-      if (snapshot->page_module == PX4LITE_MODULE_LORA) { s_comm_view = UI_COMM_LOCAL; }
+      if (snapshot->page_module == PX4LITE_MODULE_LORA) { s_comm_view = UI_COMM_LOCAL; s_radio_view = UI_RADIO_CLOSED; }
       (void)Display_SetHmiPage(s_experiment_pages[i].page);
       break;
     }
   }
+}
+
+/** @brief 空速和分包比较固定包长与周期，基准及 LBT 允许选择。 */
+static uint8_t UiRadioLocked(void) { return (uint8_t)(s_radio_profile >= PX4LITE_LAB_AIR_4800); }
+
+/** @brief 仅使用当前实际课堂信道，专项请求不携带可编辑的信道。 */
+static uint8_t UiRadioClassChannel(void)
+{
+  unsigned int i;
+  for (i = 0U; i < sizeof(s_comm_channels) / sizeof(s_comm_channels[0]); i++) {
+    if (s_comm_state.radio.channel == s_comm_channels[i]) { return 1U; }
+  }
+  return 0U;
+}
+
+/** @brief 发送以实际读回和已核验的本轮配置为准，不把点击 Apply 当作生效。 */
+static uint8_t UiRadioCanStart(void)
+{
+  const Px4Lite_LabTest_t *test = &s_comm_state.test;
+  const Px4Lite_LoRaConfig_t *radio = &s_comm_state.radio;
+  return (uint8_t)(test->mode == PX4LITE_LAB_MODE_TEST && test->verified && !test->failed &&
+      !test->configuring && !test->draining && !test->running && !radio->busy &&
+      test->profile == s_radio_profile && radio->fixed_verified && radio->test_profile == s_radio_profile && UiRadioClassChannel() &&
+      Lora_TxPowerAllowed(radio->channel_known, radio->tx_power_dbm));
+}
+
+/** @brief 设置只改草稿。切换子页不发送任何请求，运行与回到普通模式由用户分别确认。 */
+static void UiRadioClick(const UiButton_t *button)
+{
+  Px4Lite_LabRequest_t request;
+  if (s_current_lvgl_page != DISPLAY_HMI_PAGE_HIDDEN || s_comm_view != UI_COMM_EXPERIMENT ||
+      UiExperimentPageClosed() || s_layout_requested || s_layout_stage || s_page_change_requested) { return; }
+  App_CopyLoraLab(&s_comm_state);
+  if (button->action == UI_ACTION_RADIO_VIEW) {
+    if (button->argument == UI_RADIO_SETUP && s_comm_state.test.running) { return; }
+    s_radio_view = (uint8_t)button->argument;
+    s_layout_requested = 1U;
+    return;
+  }
+  if (button->action == UI_ACTION_RADIO_SETTING && s_radio_view == UI_RADIO_SETUP) {
+    switch (button->argument) {
+      case UI_RADIO_TARGET: s_radio_target = (uint8_t)((s_radio_target + 1U) % 3U); break;
+      case UI_RADIO_PROFILE:
+        s_radio_profile = (uint8_t)((s_radio_profile + 1U) % 4U);
+        if (UiRadioLocked()) { s_radio_length = 2U; s_radio_interval = 1U; }
+        break;
+      case UI_RADIO_LENGTH: if (!UiRadioLocked()) { s_radio_length = (uint8_t)((s_radio_length + 1U) % 4U); } break;
+      case UI_RADIO_INTERVAL: if (!UiRadioLocked()) { s_radio_interval = (uint8_t)((s_radio_interval + 1U) % 3U); } break;
+      case UI_RADIO_COUNT: s_radio_count = (uint8_t)((s_radio_count + 1U) % 4U); break;
+      default: return;
+    }
+    s_content_pending = 1U;
+    return;
+  }
+  if (button->action != UI_ACTION_RADIO_COMMAND || s_radio_view != UI_RADIO_RUN) { return; }
+  s_content_pending = 1U;
+  memset(&request, 0, sizeof(request));
+  request.operation = (Px4Lite_LabOperation_t)button->argument;
+  if (request.operation == PX4LITE_LAB_TEST_START && !UiRadioCanStart()) { return; }
+  request.profile = s_radio_profile;
+  request.target = s_radio_targets[s_radio_target];
+  request.length = s_radio_lengths[s_radio_length];
+  request.interval_ms = s_comm_intervals[s_radio_interval];
+  request.count = s_radio_counts[s_radio_count].frames;
+  s_radio_feedback = App_RequestLoraLab(&request);
+  s_radio_feedback_until_ms = s_last_tick_ms + 1500U;
 }
 
 /** @brief 固定按钮统一分发；导航、冻结和日志浏览不会产生控制请求。 */
@@ -1541,8 +1727,15 @@ static void UiButtonEvent(lv_event_t *event)
   }
   if (code != LV_EVENT_CLICKED) { return; }
   switch (button->action) {
+    case UI_ACTION_IMU_VIEW: case UI_ACTION_IMU_TOOL:
+      UiImuClick(button); break;
     case UI_ACTION_PAGE:
     case UI_ACTION_BACK:
+      if (button->action == UI_ACTION_BACK && s_imu_view != UI_IMU_CLOSED) {
+        s_imu_view = UiImuParent();
+        s_layout_requested = 1U;
+        break;
+      }
 #if PX4LITE_ENABLE_LOCAL_CAPTURE
       s_capture_desired_source = 255U;
 #endif
@@ -1581,6 +1774,8 @@ static void UiButtonEvent(lv_event_t *event)
         else { s_diag_offset = 0U; s_diag_view = 0U; }
       }
       Display_LvglUpdateModules(); break;
+    case UI_ACTION_RADIO_VIEW: case UI_ACTION_RADIO_SETTING: case UI_ACTION_RADIO_COMMAND:
+      UiRadioClick(button); break;
     case UI_ACTION_COMM_VIEW:
       s_comm_view=(uint8_t)((s_comm_view+1U)%UI_COMM_VIEW_COUNT); s_layout_requested=1U; break;
     case UI_ACTION_LAB_DATA:
@@ -1718,7 +1913,7 @@ static void UiButtonEvent(lv_event_t *event)
     case UI_ACTION_DOWN:
       if (UiMotorInputReady()) { UiControlFeedback(Display_RequestMotorAutoLanding()); }
       break;
-    case UI_ACTION_ATTITUDE: UiControlFeedback(Display_RequestAttitudeAction((Px4Lite_AttitudeAction_t)button->argument)); break;
+    case UI_ACTION_ATTITUDE: UiAttitudeClick((Px4Lite_AttitudeAction_t)button->argument); break;
     default: break;
   }
 }
@@ -1895,7 +2090,7 @@ static void Display_LvglLayoutChrome(void)
   uint8_t secondary = (s_current_lvgl_page >= DISPLAY_HMI_PAGE_HIDDEN) ? 1U : 0U;
   if (s_current_lvgl_page == DISPLAY_HMI_PAGE_HIDDEN) { title = "Comm"; }
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DIAGNOSTICS) { title = "Diagnostics"; }
-  else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS) { title = "Details"; }
+  else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS) { title = s_imu_view ? "Measurement" : "Details"; }
 #if PX4LITE_ENABLE_LOCAL_CAPTURE
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_NMEA) { title = "GNSS Frames"; }
 #endif
@@ -1966,9 +2161,10 @@ static void Display_LvglLayoutSelfCheck(void)
     (void)UiLabel(s_modules[i].name, x + 18, y, 133, &lv_font_montserrat_14, UI_COLOR_TEXT);
     s_state_labels[i] = UiLabel("", x + 18, y + 19, 133, &lv_font_montserrat_12, UI_COLOR_MUTED);
     s_state_text[i] = NULL;
-    UiUpdateSelfCheckIndicator(i);
     lv_obj_clear_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN);
   }
+  s_next_gnss_status_ms = s_next_status_ms = s_last_tick_ms;
+  UiRefreshSelfCheck(s_last_tick_ms);
   if ((closed & (1UL << PX4LITE_MODULE_BARO)) != 0U) {
     (void)UiButton("Baro >", 22, 293, 132, 34, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_BARO, 0x173749);
   }
@@ -2019,7 +2215,9 @@ static void Display_LvglLayoutAttitude(void)
   if (closed) {
     (void)UiLabel("Calibration N/A", 314, 247, 460, &display_lvgl_font_zh_16, UI_COLOR_TEXT);
   } else {
-    UiValue(DISPLAY_HMI_VAR_ATTITUDE_PHASE, 314, 247, 460);
+    UiValue(DISPLAY_HMI_VAR_ATTITUDE_PHASE, 314, 247, 207);
+    s_row_labels[3] = UiLabel("", 526, 247, 250, &lv_font_montserrat_14, UI_COLOR_ACCENT);
+    s_bias_disabled = 0U;
     (void)UiButton("IMU >", 672, 68, 104, 40, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749);
     (void)UiButton("BIAS", 310, 275, 145, 48, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_BIAS, 0x173749);
     (void)UiButton("ZERO", 470, 275, 145, 48, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_ZERO, 0x173749);
@@ -2088,14 +2286,558 @@ static void Display_LvglLayoutMotor(void)
   UiMotorLockControls();
 }
 
+/** @brief 记录详情、设置和清除确认均返回所属视图，不中断周期采集。 */
+static uint8_t UiImuParent(void)
+{
+  if (s_imu_view == UI_IMU_CONFIRM) { return UI_IMU_SETUP; }
+  if (s_imu_view > UI_IMU_RECORDS) { return UI_IMU_RECORDS; }
+  return s_imu_view == UI_IMU_RECORDS ? UI_IMU_DATA : UI_IMU_CLOSED;
+}
+
+/** @brief 仅编辑记录草稿或浏览位置。选中行在本页循环，翻页后落到新页首行。 */
+static void UiImuRecordEdit(const UiButton_t *button)
+{
+  uint8_t first = (uint8_t)(s_record_selected / UI_RECORD_ROWS * UI_RECORD_ROWS);
+  s_record_rendered = 255U;
+  switch (button->argument) {
+    case UI_IMU_FIELD:
+      s_record_field = (uint8_t)((s_record_field + 1U) % (IMULAB_GROUPS + 1U));
+      break;
+    case UI_IMU_PREV_PAGE: s_record_selected = 0U; break;
+    case UI_IMU_NEXT_PAGE:
+      if (s_imu_lab.record_count > UI_RECORD_ROWS) { s_record_selected = UI_RECORD_ROWS; }
+      break;
+    case UI_IMU_SELECT:
+      if (++s_record_selected >= s_imu_lab.record_count || s_record_selected >= first + UI_RECORD_ROWS) {
+        s_record_selected = first;
+      }
+      break;
+    case UI_IMU_PREV: if (s_record_selected) { --s_record_selected; } break;
+    case UI_IMU_NEXT:
+      if (s_record_selected + 1U < s_imu_lab.record_count) { ++s_record_selected; }
+      break;
+    case UI_IMU_REC_DELAY:
+      s_record_delay = (uint8_t)((s_record_delay + 1U) % sizeof(s_imu_delays));
+      UiText(button->label, s_imu_delay_text[s_record_delay]);
+      break;
+    case UI_IMU_INTERVAL:
+      s_record_interval = (uint8_t)((s_record_interval + 1U) % sizeof(s_record_intervals));
+      UiText(button->label, s_record_gap_labels[s_record_interval]);
+      break;
+    case UI_IMU_SAMPLES:
+      s_record_samples = (uint8_t)(s_record_samples % IMULAB_RECORD_CAPACITY + 1U);
+      UiText(button->label, s_record_count_labels[s_record_samples - 1U]);
+      break;
+    default: break;
+  }
+}
+
+/** @brief 仅本机详情页明确点击时发命令。切换读数和统计组不会触发清零或结束。 */
+static void UiImuClick(const UiButton_t *button)
+{
+  static const uint16_t tau_ms[] = {100U, 250U, 490U, 1000U, 2000U};
+  Px4Lite_ImuLabRequest_t request;
+  uint8_t i;
+  if (s_layout_requested || s_layout_stage || s_page_change_requested ||
+      s_current_lvgl_page != DISPLAY_HMI_PAGE_DETAILS || s_details_kind != UI_DETAILS_IMU ||
+      UiExperimentPageClosed()) { return; }
+  if (button->action == UI_ACTION_IMU_VIEW) {
+    s_imu_view = (uint8_t)button->argument;
+    s_layout_requested = 1U;
+    return;
+  }
+  if (!s_imu_view) { return; }
+  s_content_pending = 1U;
+  if (button->argument >= UI_IMU_FIELD && button->argument != UI_IMU_SAVE_ONE) {
+    UiImuRecordEdit(button);
+    return;
+  }
+  if (button->argument == UI_IMU_GROUP) {
+    s_imu_group = (uint8_t)((s_imu_group + 1U) % (IMULAB_GROUPS + 1U));
+    return;
+  }
+  if (button->argument == UI_IMU_DELAY) {
+    s_imu_delay_index = (uint8_t)((s_imu_delay_index + 1U) % sizeof(s_imu_delays));
+    UiText(button->label, s_imu_delay_text[s_imu_delay_index]);
+    return;
+  }
+  if (button->argument == UI_IMU_TIME) {
+    s_imu_time_index = (uint8_t)((s_imu_time_index + 1U) % sizeof(s_imu_times));
+    UiText(button->label, s_imu_time_text[s_imu_time_index]);
+    return;
+  }
+  memset(&request, 0, sizeof(request));
+  request.action = (uint8_t)button->argument;
+  if (request.action == UI_IMU_SAVE_ONE || request.action == IMULAB_RECORD) {
+    request.action = IMULAB_RECORD;
+    request.samples = button->argument == UI_IMU_SAVE_ONE ? 1U : s_record_samples;
+    request.delay_s = button->argument == UI_IMU_SAVE_ONE ? 0U : s_imu_delays[s_record_delay];
+    request.interval_s = s_record_intervals[s_record_interval];
+  } else if (request.action == IMULAB_RECORD_CLEAR) {
+    if (s_imu_view != UI_IMU_CONFIRM) { return; }
+  } else if (request.action == IMULAB_START || request.action == IMULAB_LATCH) {
+    request.delay_s = s_imu_delays[s_imu_delay_index];
+    if (request.action == IMULAB_START) { request.duration_s = s_imu_times[s_imu_time_index]; }
+  } else if (request.action == IMULAB_TAU) {
+    for (i = 0U; i < sizeof(tau_ms)/sizeof(tau_ms[0]) && tau_ms[i] <= s_imu_lab.tau_ms; i++) {}
+    request.tau_ms = i < sizeof(tau_ms)/sizeof(tau_ms[0]) ? tau_ms[i] : tau_ms[0];
+  } else if (request.action == UI_IMU_DEFAULT) {
+    request.action = IMULAB_TAU;
+    request.tau_ms = 490U;
+  }
+  s_imu_notice = (uint8_t)App_RequestImuLab(&request);
+  s_imu_notice_until_ms = s_last_tick_ms + 1200U;
+  if (request.action == IMULAB_RECORD_CLEAR && s_imu_notice == PX4LITE_OK) {
+    s_record_selected = 0U;
+    s_imu_view = UI_IMU_RECORDS;
+    s_layout_requested = 1U;
+  }
+}
+
+/** @brief 格式化同一帧的传感器、补偿和算法结果，不读取主屏相对显示模型。 */
+static void UiImuFrame(const Px4Lite_ImuLabFrame_t *f)
+{
+  if (!f->valid) {
+    (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "No fresh IMU sample. Check the sensor.");
+    return;
+  }
+  (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "#%lu  at %lu ms / dt %u us / %.2f C / %s %s / %s",
+                 (unsigned long)f->sequence, (unsigned long)f->sample_ms, (unsigned int)f->period_us,
+                 (double)f->temp_cdeg / 100.0, UiBiasName(f->bias_mode),
+                 f->bias_valid ? "applied" : "raw", f->still ? "Still" : "Not still");
+  if (s_imu_view == UI_IMU_DATA || s_imu_view == UI_IMU_REVIEW) {
+    (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Accel (mg)     X %.0f    Y %.0f    Z %.0f      Norm %.3f g",
+                   (double)f->accel[0], (double)f->accel[1], (double)f->accel[2], (double)f->norm_g);
+    (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Gyro (deg/s)       X %.3f    Y %.3f    Z %.3f",
+                   (double)f->gyro[0], (double)f->gyro[1], (double)f->gyro[2]);
+    if (f->bias_valid) {
+      (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Bias (deg/s)        X %.3f    Y %.3f    Z %.3f",
+                     (double)f->bias[0], (double)f->bias[1], (double)f->bias[2]);
+    } else { (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "%s",
+                f->bias_mode == PX4LITE_BIAS_OFF ? "Bias OFF. Corrected equals raw gyro." :
+                "Bias not set. No gyro correction applied."); }
+    (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "Corrected (deg/s)    X %.3f    Y %.3f    Z %.3f",
+                   (double)f->corr[0], (double)f->corr[1], (double)f->corr[2]);
+    (void)UiFormat(s_row_text[6], UI_ROW_TEXT_LEN, "System (deg)    Roll %.2f    Pitch %.2f    Rel yaw %.2f",
+                   (double)f->system[0], (double)f->system[1], (double)f->system[2]);
+  } else {
+    (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Accel tilt (deg)      Roll %.2f     Pitch %.2f     Norm %.3f g",
+                   (double)f->tilt[0], (double)f->tilt[1], (double)f->norm_g);
+    (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Gyro only (deg)     Roll %.2f     Pitch %.2f",
+                   (double)f->integral[0], (double)f->integral[1]);
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Fusion (deg)    Roll %.2f     Pitch %.2f",
+                   (double)f->fusion[0], (double)f->fusion[1]);
+    (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "System (deg)    Roll %.2f    Pitch %.2f    Rel yaw %.2f",
+                   (double)f->system[0], (double)f->system[1], (double)f->system[2]);
+    (void)UiFormat(s_row_text[6], UI_ROW_TEXT_LEN, "Filter tau %u ms     Alpha %.4f     Accel trust %.1f%%",
+                   (unsigned int)f->tau_ms, (double)f->alpha, (double)f->trust * 100.0);
+  }
+}
+
+/** @brief 每次只投影一个统计组。最后一个视图展示三轴补偿后单轴积分，单位度。 */
+static void UiImuStats(void)
+{
+  static const char * const axes[6] = {"X", "Y", "Z", "Roll", "Pitch", "Yaw"};
+  uint8_t i;
+  if (!s_imu_lab.count) {
+    (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "No samples. Start measures all groups together.");
+    return;
+  }
+  if (s_imu_group == IMULAB_GROUPS) {
+    (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Corrected gyro / single axis integrals (deg)");
+    for (i = 0U; i < 3U; i++) {
+      (void)UiFormat(s_row_text[i+2U], UI_ROW_TEXT_LEN, "%s     Net %.3f       Total travel %.3f",
+                     axes[i], (double)s_imu_lab.net[i], (double)s_imu_lab.travel[i]);
+    }
+    return;
+  }
+  for (i = 0U; i < (s_imu_group <= IMULAB_SYSTEM ? 3U : 2U); i++) {
+    const Px4Lite_ImuLabStat_t *s = &s_imu_lab.stat[i];
+    const char *axis = axes[i + (s_imu_group >= IMULAB_SYSTEM ? 3U : 0U)];
+    (void)UiFormat(s_row_text[1U + 2U*i], UI_ROW_TEXT_LEN, "%s     First %.3f    Last %.3f    Min %.3f    Max %.3f",
+                   axis, (double)s->first, (double)s->last, (double)s->min, (double)s->max);
+    (void)UiFormat(s_row_text[2U + 2U*i], UI_ROW_TEXT_LEN, "        Mean %.3f    SD %.3f    Max deviation %.3f",
+                   (double)s->mean, (double)s->sd, (double)s->max_dev);
+  }
+  if (s_imu_group == IMULAB_FUSION) {
+    (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "Measured tau %u ms   /   Current setting %u ms",
+                   (unsigned int)s_imu_lab.measured_tau_ms, (unsigned int)s_imu_lab.tau_ms);
+  }
+}
+
+/** @brief 每个表格单元格借用相应行的余下文本空间，避免增加整页字符串或帧缓存。 */
+static void UiImuRecordCells(uint8_t row, const float *values)
+{
+  uint8_t i;
+  for (i = 0U; i < 3U; ++i) {
+    char *text = s_row_text[row] + UI_RECORD_TEXT + i * UI_RECORD_CELL;
+    if (row == 1U) {
+      static const char * const names[] = {"X", "Y", "Z", "Roll", "Pitch", "Rel yaw"};
+      uint8_t angle = (uint8_t)(s_record_field >= IMULAB_SYSTEM && s_record_field < IMULAB_GROUPS);
+      (void)UiFormat(text, UI_RECORD_CELL, "%s", angle && i == 2U && s_record_field != IMULAB_SYSTEM ?
+                     "" : names[i + (angle ? 3U : 0U)]);
+    } else if (!values || (i == 2U && s_record_field > IMULAB_SYSTEM && s_record_field < IMULAB_GROUPS)) {
+      (void)UiFormat(text, UI_RECORD_CELL, "%s", "");
+    } else {
+      (void)UiFormat(text, UI_RECORD_CELL, s_record_field == IMULAB_ACCEL ? "%.0f" : "%.3f", (double)values[i]);
+    }
+    UiText(s_labels[s_record_first_cell + (row-1U) * 3U + i], text);
+  }
+}
+
+/** @brief 五行表格只在内容变化时读，每次覆盖同一显示快照内的帧。时间为采样开机毫秒。 */
+static void UiImuRecordTable(uint8_t count)
+{
+  static const char * const fields[] = {
+    "Accel (mg)", "Gyro (deg/s)", "Corrected (deg/s)", "System (deg)",
+    "Accel tilt (deg)", "Gyro only (deg)", "Fusion (deg)", "Bias (deg/s)"
+  };
+  uint8_t row, first = (uint8_t)(s_record_selected / UI_RECORD_ROWS * UI_RECORD_ROWS);
+  (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "%s    %u/%u saved    Page %u/2",
+                 fields[s_record_field], (unsigned int)count, (unsigned int)IMULAB_RECORD_CAPACITY,
+                 (unsigned int)(first / UI_RECORD_ROWS + 1U));
+  if (s_record_rendered == count) { s_row_written |= 0x7EU; return; }
+  s_record_rendered = count;
+  (void)UiFormat(s_row_text[1], UI_RECORD_TEXT, "No.    Boot time (ms)");
+  UiImuRecordCells(1U, 0);
+  for (row = 2U; row < 2U + UI_RECORD_ROWS; row++) {
+    uint8_t index = (uint8_t)(first + row - 2U);
+    Px4Lite_ImuLabFrame_t *f = &s_imu_lab.frame;
+    const float *v = 0;
+    if (index < count) {
+      if (App_CopyImuRecord(index, f) == PX4LITE_OK && f->valid) {
+        (void)UiFormat(s_row_text[row], UI_RECORD_TEXT, "%s%02u      %lu",
+                       index == s_record_selected ? "> " : "    ", (unsigned int)index+1U, (unsigned long)f->sample_ms);
+        switch (s_record_field) {
+          case IMULAB_ACCEL: v = f->accel; break;
+          case IMULAB_GYRO: v = f->gyro; break;
+          case IMULAB_CORR: v = f->corr; break;
+          case IMULAB_SYSTEM: v = f->system; break;
+          case IMULAB_TILT: v = f->tilt; break;
+          case IMULAB_INTEGRAL: v = f->integral; break;
+          case IMULAB_FUSION: v = f->fusion; break;
+          default:
+            if (f->bias_valid) { v = f->bias; }
+            else { (void)UiFormat(s_row_text[row], UI_RECORD_TEXT, "%s   N/A", s_row_text[row]); }
+            break;
+        }
+      } else {
+        (void)UiFormat(s_row_text[row], UI_RECORD_TEXT, "%02u     N/A", (unsigned int)index+1U);
+        s_record_rendered = 255U;
+      }
+    } else { (void)UiFormat(s_row_text[row], UI_RECORD_TEXT, "%s", ""); }
+    UiImuRecordCells(row, v);
+  }
+}
+
+/** @brief 记录与保持、统计互不覆盖，展示独立回执及本轮剩余倒计时。 */
+static void UiImuRecords(void)
+{
+  static const char * const states[] = {"Ready", "Waiting", "Recording", "Done", "PARTIAL"};
+  uint8_t count = s_imu_lab.record_count;
+  uint8_t phase = s_imu_lab.record_phase;
+  const char *hint = "Records use live samples. Hold and statistics stay separate.";
+  if (s_record_selected >= count) { s_record_selected = count ? (uint8_t)(count - 1U) : 0U; }
+  if (phase == IMULAB_WAIT || phase == IMULAB_RUNNING) {
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "%s    %u/%u saved    Next in %.1f s    Interval %u s",
+                   states[phase], (unsigned int)count, (unsigned int)s_imu_lab.record_target,
+                   (double)s_imu_lab.record_remaining_ms/1000.0, (unsigned int)s_imu_lab.record_interval_s);
+    hint = "Capture in progress. Stop from Setup to keep completed records.";
+  } else {
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "%s    %u/%u saved in RAM    Power off clears records.",
+                   phase <= IMULAB_PARTIAL ? states[phase] : "N/A", (unsigned int)count, (unsigned int)IMULAB_RECORD_CAPACITY);
+  }
+  if (s_imu_view == UI_IMU_CONFIRM) {
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Clear IMU Records?");
+    (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Delete all %u saved IMU records? This cannot be undone.", (unsigned int)count);
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Hold, statistics and SD files are unaffected.");
+    hint = "Cancel to keep all records.";
+  } else if (s_imu_view == UI_IMU_SETUP) {
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "IMU Records / Setup");
+    (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Plan     Delay %u s     Count %u     Every %u s",
+                   (unsigned int)s_imu_delays[s_record_delay], (unsigned int)s_record_samples,
+                   (unsigned int)s_record_intervals[s_record_interval]);
+    (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "One sample uses delay only. The interval applies after the first sample.");
+    (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "New records append to this list. Clear only removes IMU records.");
+    if (phase != IMULAB_WAIT && phase != IMULAB_RUNNING && count + s_record_samples > IMULAB_RECORD_CAPACITY) {
+      hint = "Not enough slots. Reduce Count or clear saved records.";
+    }
+  } else if (s_imu_view == UI_IMU_RECORDS) {
+    UiImuRecordTable(count);
+    if (count >= IMULAB_RECORD_CAPACITY) { hint = "Memory full. Use Setup to clear records after copying your data."; }
+    else if (!count && phase != IMULAB_WAIT) { hint = "Capture one now or use Setup for delayed and periodic recording."; }
+  } else {
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Record %u/%u   %s   /   ZERO excluded",
+                   (unsigned int)s_record_selected+1U, (unsigned int)count,
+                   s_imu_view == UI_IMU_REVIEW ? "Sensor Data" : "Attitude");
+    if (s_record_selected < count && App_CopyImuRecord(s_record_selected, &s_imu_lab.frame) == PX4LITE_OK &&
+        s_imu_lab.frame.valid) { UiImuFrame(&s_imu_lab.frame); }
+    else { (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Record unavailable. Return to the table."); }
+  }
+  if ((int32_t)(s_imu_notice_until_ms - s_last_tick_ms) > 0 && s_imu_notice != PX4LITE_OK) {
+    hint = s_imu_notice == PX4LITE_BUSY ? "Busy. Retry the request." : "Request rejected. Check the IMU.";
+  } else if (s_imu_lab.pending) { hint = "Request queued"; }
+  else if (s_imu_lab.record_result == PX4LITE_STALE || s_imu_lab.record_result == PX4LITE_NOT_READY) {
+    hint = "Missing data. Check IMU connectivity. Earlier records were kept.";
+  } else if (s_imu_lab.record_result == PX4LITE_BUSY) { hint = "Recording busy. Stop before changing the plan."; }
+  else if (s_imu_lab.record_result == PX4LITE_OVERFLOW) { hint = "Not enough slots. No records were overwritten."; }
+  (void)UiFormat(s_row_text[7], UI_ROW_TEXT_LEN, "%s", hint);
+}
+
+/** @brief 根据上轮已确认的阶段禁用冲突操作，界面不改后台状态。 */
+static void UiImuButtons(uint8_t ready)
+{
+  uint8_t i;
+  App_AttitudeStatus_t st;
+  uint8_t known = (uint8_t)(App_CopyAttitudeStatus(&st) == PX4LITE_OK);
+  uint8_t calibrating = (uint8_t)(!known || UiBiasCalibrating(&st));
+  uint8_t measuring = (uint8_t)(s_imu_lab.phase == IMULAB_WAIT || s_imu_lab.phase == IMULAB_RUNNING);
+  uint8_t saving = (uint8_t)(s_imu_lab.record_phase == IMULAB_WAIT || s_imu_lab.record_phase == IMULAB_RUNNING);
+  uint8_t count = s_imu_lab.record_count;
+  for (i = UI_NAV_COUNT; i < s_button_used; i++) {
+    UiButton_t *b = &s_buttons[i];
+    uint8_t disabled = (uint8_t)(!ready || s_imu_lab.pending);
+    uint16_t bit = (uint16_t)(1U << i);
+    if (b->action == UI_ACTION_ATTITUDE && b->argument == PX4LITE_ATTITUDE_ACTION_MODE) {
+      static const char * const labels[] = {"Bias AUTO >", "Bias OFF >", "Bias MANUAL >"};
+      UiText(b->label, known && st.bias_mode <= PX4LITE_BIAS_MANUAL ? labels[st.bias_mode] : "Bias N/A");
+      disabled |= (uint8_t)(!known || UiBiasBlocked(&st, 1U) || measuring || saving || s_imu_lab.latch_pending);
+    } else if (b->action == UI_ACTION_IMU_VIEW && b->argument == UI_IMU_CONFIRM) {
+      disabled |= (uint8_t)(!count || saving);
+    } else if (b->action == UI_ACTION_IMU_VIEW && b->argument == UI_IMU_REVIEW) {
+      disabled |= (uint8_t)!count;
+    } else if (b->action != UI_ACTION_IMU_TOOL) { continue; }
+    else switch (b->argument) {
+      case UI_IMU_FIELD: disabled = (uint8_t)!ready; break;
+      case UI_IMU_PREV_PAGE: disabled |= (uint8_t)(s_record_selected < UI_RECORD_ROWS); break;
+      case UI_IMU_NEXT_PAGE:
+        disabled |= (uint8_t)(count <= UI_RECORD_ROWS || s_record_selected >= UI_RECORD_ROWS); break;
+      case UI_IMU_SELECT: disabled |= (uint8_t)(count <= 1U); break;
+      case UI_IMU_PREV: disabled |= (uint8_t)!s_record_selected; break;
+      case UI_IMU_NEXT: disabled |= (uint8_t)(s_record_selected+1U >= count); break;
+      case UI_IMU_SAVE_ONE: disabled |= (uint8_t)(calibrating || saving || count >= IMULAB_RECORD_CAPACITY); break;
+      case UI_IMU_SAMPLES: case UI_IMU_INTERVAL: case UI_IMU_REC_DELAY: disabled |= saving; break;
+      case IMULAB_RECORD:
+        UiText(b->label, s_record_samples == 1U ? "Capture" : "Start");
+        disabled |= (uint8_t)(calibrating || saving || count+s_record_samples > IMULAB_RECORD_CAPACITY);
+        break;
+      case IMULAB_RECORD_STOP: disabled |= (uint8_t)!saving; break;
+      case IMULAB_RECORD_CLEAR: disabled |= (uint8_t)(!count || saving); break;
+      case UI_IMU_GROUP: disabled = 0U; break;
+      case UI_IMU_DELAY: disabled |= s_imu_lab.latch_pending; break;
+      case IMULAB_LIVE: disabled |= (uint8_t)(!s_imu_lab.held && !s_imu_lab.latch_pending); break;
+      case IMULAB_LATCH: disabled |= (uint8_t)(calibrating || s_imu_lab.latch_pending); break;
+      case IMULAB_START: disabled |= (uint8_t)(calibrating || measuring); break;
+      case IMULAB_STOP: disabled |= (uint8_t)!measuring; break;
+      case IMULAB_TAU: case UI_IMU_DEFAULT: case IMULAB_INIT:
+        disabled |= (uint8_t)(calibrating || measuring || s_imu_lab.held || s_imu_lab.latch_pending); break;
+      default: disabled |= measuring; break;
+    }
+    if ((s_imu_disabled & bit) == (disabled ? bit : 0U)) { continue; }
+    if (disabled) {
+      s_imu_disabled |= bit;
+      lv_obj_add_state(b->obj, LV_STATE_DISABLED);
+      lv_obj_set_style_bg_color(b->obj, lv_color_hex(0x38424BU), 0);
+    } else {
+      uint8_t stop = (uint8_t)(b->action == UI_ACTION_IMU_TOOL &&
+                               (b->argument == IMULAB_STOP || b->argument == IMULAB_RECORD_STOP ||
+                                b->argument == IMULAB_RECORD_CLEAR));
+      uint8_t start = (uint8_t)(b->action == UI_ACTION_IMU_TOOL &&
+                                (b->argument == IMULAB_START || b->argument == IMULAB_LATCH ||
+                                 b->argument == IMULAB_RECORD || b->argument == UI_IMU_SAVE_ONE));
+      s_imu_disabled &= (uint16_t)~bit;
+      lv_obj_clear_state(b->obj, LV_STATE_DISABLED);
+      lv_obj_set_style_bg_color(b->obj, lv_color_hex(stop ? 0x782538U : (start ? 0x214C36U : 0x173749U)), 0);
+    }
+  }
+  if (ready && s_imu_view <= UI_IMU_SETUP && (calibrating ||
+      (s_imu_view == UI_IMU_DATA && st.phase == PX4LITE_ATTITUDE_FAILED && st.action == PX4LITE_ATTITUDE_ACTION_BIAS))) {
+    if (!known) { (void)UiFormat(s_row_text[7], UI_ROW_TEXT_LEN, "Bias status unavailable"); }
+    else if (calibrating) {
+      (void)UiFormat(s_row_text[7], UI_ROW_TEXT_LEN, "%s bias: keep still   %u%%",
+                     UiBiasName(st.bias_mode), (unsigned int)st.progress);
+    } else {
+      (void)UiFormat(s_row_text[7], UI_ROW_TEXT_LEN, "%s calibration failed. %s",
+                     UiBiasName(st.bias_mode), st.bias_valid ? "Previous correction kept." : "No correction applied.");
+    }
+    UiText(s_row_labels[7], s_row_text[7]);
+  }
+}
+
+/** @brief 显示任务按 5 Hz 复制一份快照。过期时不沿用上轮实时数据，统计仍可读取。 */
+static void UiImuRefresh(void)
+{
+  static const char * const names[IMULAB_GROUPS+1U] = {
+    "Accel (mg)", "Gyro (deg/s)", "Corrected (deg/s)", "System (deg)",
+    "Accel tilt (deg)", "Gyro only (deg)", "Fusion (deg)", "Turns (deg)"
+  };
+  static const char * const phases[] = {"Idle", "Waiting", "Running", "Done", "PARTIAL"};
+  uint8_t group = s_imu_group < IMULAB_GROUPS ? s_imu_group : IMULAB_CORR;
+  uint8_t ready = (uint8_t)(App_CopyImuLab(group, &s_imu_lab, s_last_tick_ms) == PX4LITE_OK);
+  const char *hint;
+  s_content_pending = 0U;
+  s_details_due_ms = s_last_tick_ms + 200U;
+  s_row_written = 0U;
+  if (!ready) {
+    if (s_imu_view == UI_IMU_RECORDS) {
+      uint8_t row;
+      for (row = 2U; row < 2U + UI_RECORD_ROWS; ++row) { UiImuRecordCells(row, 0); }
+      s_record_rendered = 255U;
+    }
+    UiText(s_page_info, "Measurement unavailable");
+    UiRowsFinish(8U, "");
+    UiImuButtons(0U);
+    return;
+  }
+  if (s_imu_view >= UI_IMU_RECORDS) {
+    UiImuRecords();
+    UiText(s_page_info, s_page_info_text);
+    UiRowsFinish(8U, "");
+    UiImuButtons(1U);
+    return;
+  }
+  if (s_imu_view == UI_IMU_STATS) {
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Statistics %u/8   %s", (unsigned int)s_imu_group+1U,
+                   names[s_imu_group]);
+    UiImuStats();
+  } else {
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "%s   /   %s   /   ZERO excluded",
+                   s_imu_view == UI_IMU_DATA ? "Sensor Data" : "Attitude", s_imu_lab.held ? "HOLD" : "Live");
+    UiImuFrame(&s_imu_lab.frame);
+  }
+  UiText(s_page_info, s_page_info_text);
+  if (s_imu_lab.latch_pending || s_imu_lab.phase == IMULAB_WAIT) {
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "%s in %.1f s   /   %s",
+                   s_imu_lab.latch_pending ? "Hold" : "Start", (double)s_imu_lab.remaining_ms/1000.0,
+                   s_imu_lab.latch_pending ? "Live cancels hold" : "Stop cancels start");
+  } else {
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "%s%s    %lu.%03lu s    /    %lu samples    /    Delay %u s",
+                   s_imu_lab.phase <= IMULAB_PARTIAL ? phases[s_imu_lab.phase] : "N/A",
+                   s_imu_lab.partial && s_imu_lab.phase != IMULAB_PARTIAL ? " / gaps" : "",
+                   (unsigned long)(s_imu_lab.elapsed_ms / 1000U), (unsigned long)(s_imu_lab.elapsed_ms % 1000U),
+                   (unsigned long)s_imu_lab.count, (unsigned int)s_imu_delays[s_imu_delay_index]);
+  }
+  if ((int32_t)(s_imu_notice_until_ms - s_last_tick_ms) > 0 && s_imu_notice != PX4LITE_OK) {
+    hint = s_imu_notice == PX4LITE_BUSY ? "Busy. Retry the request." : "Request rejected. Check the IMU.";
+  } else if (s_imu_lab.pending) { hint = "Request queued"; }
+  else if (s_imu_view == UI_IMU_STATS && s_imu_lab.phase == IMULAB_PARTIAL &&
+           s_imu_lab.end_reason != IMULAB_END_NONE) {
+    switch (s_imu_lab.end_reason) {
+      case IMULAB_END_NO_START_SAMPLE: hint = "No valid sample at start."; break;
+      case IMULAB_END_TIMEOUT: hint = "No valid IMU samples for over 200 ms."; break;
+      case IMULAB_END_SOURCE_RESET: hint = "IMU stopped or restarted."; break;
+      case IMULAB_END_BIAS_CHANGED: hint = "Bias changed. Start a new measurement."; break;
+      case IMULAB_END_SAMPLE_LIMIT: hint = "Sample limit reached."; break;
+      default: hint = "Measurement ended early."; break;
+    }
+  } else if (s_imu_view == UI_IMU_STATS && s_imu_lab.gap_count != 0U) {
+    (void)UiFormat(s_row_text[7], UI_ROW_TEXT_LEN, "Gaps %lu / max interval %u ms / turns may be incomplete",
+                   (unsigned long)s_imu_lab.gap_count, (unsigned int)s_imu_lab.max_interval_ms);
+    hint = NULL;
+  }
+  else if (s_imu_lab.result == PX4LITE_BUSY) { hint = "Busy. Stop measuring or switch to Live."; }
+  else if (s_imu_lab.result == PX4LITE_STALE || s_imu_lab.result == PX4LITE_NOT_READY) {
+    hint = "Sample unavailable. Check the sensor before retrying.";
+  } else if (s_imu_lab.result != PX4LITE_OK && s_imu_lab.result != PX4LITE_IDLE) { hint = "Request failed."; }
+  else if (s_imu_view == UI_IMU_STATS) { hint = "Start resets statistics and comparison angles. Hold affects only the readings."; }
+  else if (s_imu_lab.held) { hint = "Live releases the snapshot. Statistics run independently."; }
+  else if (s_imu_view == UI_IMU_ANGLES) { hint = "Init and tau reset comparison angles only. Default tau 490 ms."; }
+  else { hint = "Delay applies to Hold and Start. Live cancels a pending hold."; }
+  if (hint) { (void)UiFormat(s_row_text[7], UI_ROW_TEXT_LEN, "%s", hint); }
+  UiRowsFinish(8U, "");
+  UiImuButtons(1U);
+}
+
+/** @brief 三个固定数值列与行号、时间列对齐；仅绑定现有标签池和行缓冲。 */
+static void UiImuRecordLayout(void)
+{
+  uint8_t row, col;
+  if (s_imu_view == UI_IMU_RECORDS) {
+    s_record_rendered = 255U;
+    s_record_first_cell = s_label_used;
+    for (row = 1U; row <= UI_RECORD_ROWS+1U; row++) {
+      for (col = 0U; col < 3U; col++) {
+        (void)UiLabel("", (lv_coord_t)(269 + col*172), (lv_coord_t)(109 + row*22), 158,
+                      &lv_font_montserrat_14, row == 1U ? UI_COLOR_MUTED : UI_COLOR_TEXT);
+      }
+    }
+    (void)UiButton("Capture now", 453, 68, 157, 40, UI_ACTION_IMU_TOOL, UI_IMU_SAVE_ONE, 0x214C36);
+    (void)UiButton("Setup", 620, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_SETUP, 0x173749);
+    (void)UiButton("Field >", 24, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_FIELD, 0x173749);
+    (void)UiButton("< Page", 176, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_PREV_PAGE, 0x173749);
+    (void)UiButton("Page >", 328, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_NEXT_PAGE, 0x173749);
+    (void)UiButton("Select >", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_SELECT, 0x173749);
+    (void)UiButton("Open", 632, 285, 144, 41, UI_ACTION_IMU_VIEW, UI_IMU_REVIEW, 0x173749);
+  } else if (s_imu_view == UI_IMU_SETUP) {
+    (void)UiButton("< Table", 453, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_RECORDS, 0x173749);
+    (void)UiButton("Clear...", 620, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_CONFIRM, 0x173749);
+    (void)UiButton(s_imu_delay_text[s_record_delay], 24, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_REC_DELAY, 0x173749);
+    (void)UiButton(s_record_gap_labels[s_record_interval], 176, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_INTERVAL, 0x173749);
+    (void)UiButton(s_record_count_labels[s_record_samples-1U], 328, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_SAMPLES, 0x173749);
+    (void)UiButton("Capture", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_RECORD, 0x214C36);
+    (void)UiButton("Stop", 632, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_RECORD_STOP, 0x782538);
+  } else if (s_imu_view == UI_IMU_CONFIRM) {
+    (void)UiButton("Cancel", 24, 285, 368, 41, UI_ACTION_IMU_VIEW, UI_IMU_SETUP, 0x173749);
+    (void)UiButton("Delete records", 408, 285, 368, 41, UI_ACTION_IMU_TOOL, IMULAB_RECORD_CLEAR, 0x782538);
+  } else {
+    (void)UiButton("< Table", 453, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_RECORDS, 0x173749);
+    (void)UiButton(s_imu_view == UI_IMU_REVIEW ? "Attitude" : "Sensor Data", 620, 68, 157, 40, UI_ACTION_IMU_VIEW,
+                   s_imu_view == UI_IMU_REVIEW ? UI_IMU_REVIEW_ANGLES : UI_IMU_REVIEW, 0x173749);
+    (void)UiButton("< Previous", 24, 285, 368, 41, UI_ACTION_IMU_TOOL, UI_IMU_PREV, 0x173749);
+    (void)UiButton("Next >", 408, 285, 368, 41, UI_ACTION_IMU_TOOL, UI_IMU_NEXT, 0x173749);
+  }
+}
+
+/** @brief 完全复用详情页面板、8 行和 7 个按钮。保留三个页头控制及底部报警摘要。 */
+static void UiImuLayout(void)
+{
+  uint8_t i;
+  s_imu_disabled = 0U;
+  s_page_info = UiLabel("", 24, 78, 421, &lv_font_montserrat_16, UI_COLOR_ACCENT);
+  for (i = 0U; i < 8U; i++) {
+    uint8_t column = (uint8_t)(s_imu_view == UI_IMU_RECORDS && i >= 1U && i <= UI_RECORD_ROWS+1U);
+    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(109 + i * 22), column ? 238 : 752, &lv_font_montserrat_14,
+                             i == 7U ? UI_COLOR_WARN : (i == 0U ? UI_COLOR_ACCENT : UI_COLOR_TEXT));
+  }
+  if (s_imu_view >= UI_IMU_RECORDS) { UiImuRecordLayout(); UiImuRefresh(); return; }
+  (void)UiButton(s_imu_view == UI_IMU_DATA ? "Attitude" : "Sensor Data", 453, 68, 157, 40, UI_ACTION_IMU_VIEW,
+                 s_imu_view == UI_IMU_DATA ? UI_IMU_ANGLES : UI_IMU_DATA, 0x173749);
+  (void)UiButton(s_imu_view == UI_IMU_STATS ? "Attitude" : "Statistics", 620, 68, 157, 40, UI_ACTION_IMU_VIEW,
+                 s_imu_view == UI_IMU_STATS ? UI_IMU_ANGLES : UI_IMU_STATS, 0x173749);
+  if (s_imu_view == UI_IMU_STATS) {
+    (void)UiButton("Group >", 24, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_GROUP, 0x173749);
+    (void)UiButton(s_imu_time_text[s_imu_time_index], 176, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_TIME, 0x173749);
+    (void)UiButton("Start", 328, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_START, 0x214C36);
+    (void)UiButton("Stop", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_STOP, 0x782538);
+    (void)UiButton("Clear", 632, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_CLEAR, 0x173749);
+  } else {
+    (void)UiButton("Hold", 24, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_LATCH, 0x214C36);
+    (void)UiButton("Live", 176, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_LIVE, 0x173749);
+    if (s_imu_view == UI_IMU_ANGLES) {
+      (void)UiButton("Init", 328, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_INIT, 0x173749);
+      (void)UiButton("Tau >", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_TAU, 0x173749);
+      (void)UiButton("Default", 632, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_DEFAULT, 0x173749);
+    } else {
+      (void)UiButton(s_imu_delay_text[s_imu_delay_index], 328, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_DELAY, 0x173749);
+      (void)UiButton("Bias N/A", 480, 285, 144, 41, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_MODE, 0x173749);
+      (void)UiButton("IMU Records", 632, 285, 144, 41, UI_ACTION_IMU_VIEW, UI_IMU_RECORDS, 0x173749);
+    }
+  }
+  UiImuRefresh();
+}
+
 /** @brief 二级数据详情共用标签池；逐路步进保留0..100%和Control保护。 */
 static void Display_LvglLayoutDetails(void)
 {
   uint8_t i;
   UiPanel(0U, 8, 62, 784, 272);
+  if (s_details_kind == UI_DETAILS_IMU && s_imu_view != UI_IMU_CLOSED) { UiImuLayout(); return; }
   s_page_info = UiLabel("", 24, 73, 472, &lv_font_montserrat_14, UI_COLOR_ACCENT);
   (void)UiButton("Next data", 648, 67, 132, 38, UI_ACTION_DETAILS_NEXT, 0, 0x173749);
   if (s_details_kind != UI_DETAILS_MOTOR) {
+    if (s_details_kind == UI_DETAILS_IMU) {
+      (void)UiButton("Measurement", 26, 293, 164, 33, UI_ACTION_IMU_VIEW, UI_IMU_DATA, 0x214C36);
+    }
     (void)UiButton("Serial >",504,67,132,38,UI_ACTION_PAGE,DISPLAY_HMI_PAGE_SERIAL,0x173749);
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
     (void)UiButton("Observe >",504,293,132,33,UI_ACTION_PAGE,DISPLAY_HMI_PAGE_OBSERVE,0x173749);
@@ -2203,9 +2945,10 @@ static void Display_LvglUpdateDetails(void)
       (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Gyro mdps: X %ld / Y %ld / Z %ld", (long)data.imu.gyro_mdps[0], (long)data.imu.gyro_mdps[1], (long)data.imu.gyro_mdps[2]);
       (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "IMU temperature %.2f C / interval %uus", (double)data.imu.temperature_cdeg / 100.0, (unsigned int)data.imu.sample_period_us);
     }
-    { App_AttitudeStatus_t status; (void)App_CopyAttitudeStatus(&status);
+    { App_AttitudeStatus_t status; if (App_CopyAttitudeStatus(&status) == PX4LITE_OK) {
       (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Action %u / phase %u / progress %u%% / reason %u", (unsigned int)status.action, (unsigned int)status.phase, (unsigned int)status.progress, (unsigned int)status.reason);
-      (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "Bias %s / display reference %s / %s", status.bias_valid ? "set" : "none", status.reference_active ? "set" : "none", s_control_feedback); }
+      (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "Bias %s / %s / display reference %s / %s", status.bias_valid ? "set" : "none", UiBiasName(status.bias_mode), status.reference_active ? "set" : "none", s_control_feedback);
+    } }
   } else if (s_details_kind == UI_DETAILS_GNSS) {
     Display_LvglFormatGnssDetails(now);
   } else if (s_details_kind == UI_DETAILS_POWER) {
@@ -2292,12 +3035,175 @@ static void Display_LvglLayoutExperimentModule(Px4Lite_ModuleId_t module)
   }
 }
 
+/**
+ * @brief 仅在发送页的统计和按钮之间显示常驻提示，保留 Stop、配置及底栏导航。
+ * @details 通过已发布的读回判断，旧数值失效后不再显示旧功率。只在状态变化时重设按钮样式。
+ */
+static void UiLabUpdatePower(void)
+{
+  const Px4Lite_LoRaConfig_t *radio = &s_comm_state.radio;
+  uint8_t blocked = (uint8_t)!Lora_TxPowerAllowed(radio->channel_known, radio->tx_power_dbm);
+  uint8_t i;
+  if (blocked && radio->channel_known && radio->tx_power_dbm > LORA_TX_MAX_DBM) {
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN,
+                   "TX BLOCKED (%u dBm). Please set TX power to %u dBm or less.",
+                   (unsigned int)radio->tx_power_dbm, (unsigned int)LORA_TX_MAX_DBM);
+  } else if (blocked) {
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "TX BLOCKED. Waiting for a valid power reading.");
+  } else if (s_comm_state.test.mode != PX4LITE_LAB_MODE_NORMAL) {
+    blocked = 1U;
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Lab mode: %s. Select Normal in Lab to resume regular TX.",
+                   s_comm_state.test.mode == PX4LITE_LAB_MODE_SILENT ? "Silent" : "Test");
+  } else {
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "%s", "");
+  }
+  UiText(s_row_labels[4], s_row_text[4]);
+  if (blocked == s_comm_tx_blocked) { return; }
+  s_comm_tx_blocked = blocked;
+  for (i = 0U; i < s_button_used; ++i) {
+    UiButton_t *button = &s_buttons[i];
+    if (button->action != UI_ACTION_LAB_COMMAND ||
+        (button->argument != PX4LITE_LAB_SEND && button->argument != PX4LITE_LAB_START)) { continue; }
+    if (blocked) { lv_obj_add_state(button->obj, LV_STATE_DISABLED); }
+    else { lv_obj_clear_state(button->obj, LV_STATE_DISABLED); }
+    lv_obj_set_style_bg_color(button->obj, lv_color_hex(blocked ? 0x38424BU :
+                              (button->argument == PX4LITE_LAB_START ? 0x214C36U : 0x173749U)), 0);
+  }
+}
+
+/** @brief 专项运行和设置各占至多七个动态按钮，保留页头、底栏和告警摘要。 */
+static void UiRadioLayout(void)
+{
+  uint8_t i;
+  s_radio_disabled = 0U;
+  s_page_info = UiLabel("", 26, 77, 412, &lv_font_montserrat_16, UI_COLOR_ACCENT);
+  (void)UiButton("Experiment", 638, 68, 136, 40, UI_ACTION_RADIO_VIEW, UI_RADIO_CLOSED, 0x173749);
+  if (s_radio_view == UI_RADIO_SETUP) {
+    (void)UiButton("< Run", 486, 68, 140, 40, UI_ACTION_RADIO_VIEW, UI_RADIO_RUN, 0x214C36);
+    (void)UiButton("", 26, 120, 366, 48, UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET, 0x173749);
+    (void)UiButton("", 406, 120, 368, 48, UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE, 0x173749);
+    (void)UiButton("", 26, 181, 240, 46, UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH, 0x173749);
+    (void)UiButton("", 280, 181, 240, 46, UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL, 0x173749);
+    (void)UiButton("", 534, 181, 240, 46, UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT, 0x173749);
+    s_row_labels[5] = UiLabel("", 26, 244, 748, &lv_font_montserrat_14, UI_COLOR_WARN);
+    (void)UiLabel("Same channel only. Apply verifies the profile. Start sends one round.",
+                  26, 280, 748, &lv_font_montserrat_14, UI_COLOR_MUTED);
+  } else {
+    (void)UiButton("Setup >", 486, 68, 140, 40, UI_ACTION_RADIO_VIEW, UI_RADIO_SETUP, 0x173749);
+    for (i = 0U; i < 5U; i++) {
+      s_row_labels[i] = UiLabel("", 26, (lv_coord_t)(116 + 28 * i), 748, &lv_font_montserrat_14,
+                               i == 4U ? UI_COLOR_WARN : UI_COLOR_TEXT);
+    }
+    (void)UiButton("Apply", 26, 268, 140, 48, UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_APPLY, 0x173749);
+    (void)UiButton("Start", 178, 268, 140, 48, UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START, 0x214C36);
+    (void)UiButton("Stop", 330, 268, 140, 48, UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_STOP, 0x782538);
+    (void)UiButton("Silent", 482, 268, 140, 48, UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_SILENT, 0x173749);
+    (void)UiButton("Normal", 634, 268, 140, 48, UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_NORMAL, 0x173749);
+  }
+}
+
+/** @brief 只改变受影响的按钮。设置草稿与读回分开显示，不因切换信道或切页写入设备。 */
+static void UiRadioUpdateButtons(void)
+{
+  const Px4Lite_LabTest_t *test = &s_comm_state.test;
+  uint8_t i;
+  for (i = 0U; i < s_button_used; i++) {
+    UiButton_t *button = &s_buttons[i];
+    uint16_t bit = (uint16_t)(1U << i);
+    uint8_t disabled = 0U;
+    uint32_t color = 0x173749;
+    if (button->action == UI_ACTION_RADIO_SETTING) {
+      UiText(button->label, s_row_text[button->argument]);
+      disabled = (uint8_t)(UiRadioLocked() &&
+          (button->argument == UI_RADIO_LENGTH || button->argument == UI_RADIO_INTERVAL));
+    } else if (button->action == UI_ACTION_RADIO_VIEW && button->argument == UI_RADIO_SETUP) {
+      disabled = test->running;
+    } else if (button->action == UI_ACTION_RADIO_COMMAND && button->argument == PX4LITE_LAB_TEST_START) {
+      disabled = (uint8_t)!UiRadioCanStart();
+      color = 0x214C36;
+    } else if (button->action == UI_ACTION_RADIO_COMMAND && button->argument == PX4LITE_LAB_TEST_APPLY) {
+      disabled = (uint8_t)(test->running || test->configuring || test->draining || s_comm_state.radio.busy);
+    } else { continue; }
+    if (!!(s_radio_disabled & bit) == !!disabled) { continue; }
+    if (disabled) { s_radio_disabled |= bit; lv_obj_add_state(button->obj, LV_STATE_DISABLED); }
+    else { s_radio_disabled &= (uint16_t)~bit; lv_obj_clear_state(button->obj, LV_STATE_DISABLED); }
+    lv_obj_set_style_bg_color(button->obj, lv_color_hex(disabled ? 0x38424BU : color), 0);
+  }
+}
+
+/** @brief 专项统计只使用当前轮的驱动受理数；无接收确认时不显示送达率。 */
+static void UiRadioUpdate(void)
+{
+  const Px4Lite_LabTest_t *test = &s_comm_state.test;
+  const Px4Lite_LoRaConfig_t *radio = &s_comm_state.radio;
+  const char *mode = test->mode == PX4LITE_LAB_MODE_NORMAL ? "Normal" :
+                     (test->mode == PX4LITE_LAB_MODE_SILENT ? "Silent" : "Test");
+  const char *state = test->configuring ? "Verifying" : test->draining ? "Finishing" :
+                      test->failed ? "Failed" : test->running ? "Running" : "Idle";
+  const char *count = s_radio_counts[s_radio_count].label;
+  uint8_t i;
+  if (s_radio_view == UI_RADIO_SETUP) {
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Lab setup / %s", mode);
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "To: %s", s_radio_names[s_radio_target]);
+    (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Profile: %s", s_radio_profiles[s_radio_profile]);
+    (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Length: %u B", (unsigned int)s_radio_lengths[s_radio_length]);
+    (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Interval: %lu s", (unsigned long)(s_comm_intervals[s_radio_interval] / 1000U));
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Count: %s", count);
+    UiText(s_row_labels[5], UiRadioLocked() ? "Comparison locked to 96 B and 2 s. Match the receiver's air rate." :
+           "Tap a setting to cycle. Use 96 B and 2 s for a baseline comparison.");
+  } else {
+    const char *hint;
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "LoRa Lab / %s / %s", mode, state);
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "Plan   %s   /   %s   /   %u B   /   %lu s   /   %s",
+                   s_radio_names[s_radio_target], s_radio_profiles[s_radio_profile],
+                   (unsigned int)s_radio_lengths[s_radio_length], (unsigned long)(s_comm_intervals[s_radio_interval] / 1000U), count);
+    if (radio->channel_known && radio->tx_power_dbm) {
+      (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Actual   CH %u   /   %u dBm   /   Air %u.%u kbps   /   Packet %u B   /   LBT %s   /   %s",
+                     (unsigned int)radio->channel, (unsigned int)radio->tx_power_dbm, (unsigned int)(radio->air_bps / 1000U),
+                     (unsigned int)((radio->air_bps % 1000U) / 100U), (unsigned int)radio->packet_bytes,
+                     radio->lbt_enabled ? "on" : "off", radio->fixed_transmission ? "Fixed" : "Transparent");
+    } else { (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Actual   CH N/A   /   Power N/A   /   Radio settings unavailable"); }
+    (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Verified profile   %s   /   Regular TX %s",
+                   (test->verified && radio->channel_known && radio->fixed_verified && radio->test_profile < 4U) ?
+                   s_radio_profiles[radio->test_profile] : "N/A", test->mode == PX4LITE_LAB_MODE_NORMAL ? "Normal" : "paused");
+    if (test->round_id && test->count) {
+      (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Round %lu   /   Queued %lu of %u   /   Errors %lu",
+                     (unsigned long)test->round_id, (unsigned long)test->queued, (unsigned int)test->count, (unsigned long)test->errors);
+    } else {
+      (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Round %lu   /   Queued %lu   /   Errors %lu%s",
+                     (unsigned long)test->round_id, (unsigned long)test->queued, (unsigned long)test->errors,
+                     test->round_id ? "   /   Continuous" : "");
+    }
+    if (!radio->channel_known || !radio->tx_power_dbm) { hint = "TX blocked. Waiting for a valid power reading."; }
+    else if (radio->tx_power_dbm > LORA_TX_MAX_DBM) { hint = "TX blocked. Set TX power to 21 dBm or less."; }
+    else if (!UiRadioClassChannel()) { hint = "TX blocked. Select a classroom channel in Config."; }
+    else if (test->configuring || radio->busy) { hint = "Waiting for radio readback. Start is disabled."; }
+    else if (test->failed) { hint = "Configuration or TX failed. Check the radio and apply again."; }
+    else if (s_radio_feedback_until_ms && (int32_t)(s_radio_feedback_until_ms - s_last_tick_ms) > 0 &&
+             s_radio_feedback != PX4LITE_OK) { hint = s_radio_feedback == PX4LITE_BUSY ? "Busy. Retry the command." : "Request rejected. Check the radio."; }
+    else if (test->draining) { hint = "Finishing the local transmission."; }
+    else if (test->running) { hint = "Stop ends this round. Normal restores regular broadcasts."; }
+    else if (UiRadioCanStart()) { hint = "Ready to start. Normal restores regular broadcasts."; }
+    else { hint = "Apply verifies the selected profile. Start sends only the selected round."; }
+    UiText(s_row_labels[4], hint);
+    for (i = 0U; i < 4U; i++) { UiText(s_row_labels[i], s_row_text[i]); }
+  }
+  UiText(s_page_info, s_page_info_text);
+  UiRadioUpdateButtons();
+}
+
 /** @brief 本机链路、教学发送与节点配置共用既有布局池。 */
 static void Display_LvglLayoutComm(void)
 {
   static const char * const next_view[UI_COMM_VIEW_COUNT]={"Config >","Local >","Experiment >"};
   uint8_t closed = UiExperimentPageClosed();
   UiPanel(0U,8,62,784,272);
+  if (!closed && s_comm_view == UI_COMM_EXPERIMENT && s_radio_view != UI_RADIO_CLOSED) {
+    UiRadioLayout();
+    App_CopyLoraLab(&s_comm_state);
+    UiRadioUpdate();
+    return;
+  }
   s_page_info=UiLabel("",24,71,480,&lv_font_montserrat_14,UI_COLOR_ACCENT);
   if (!closed) { (void)UiButton(next_view[s_comm_view],634,65,146,42,UI_ACTION_COMM_VIEW,0,0x173749); }
   if (closed || s_comm_view == UI_COMM_LOCAL) {
@@ -2317,9 +3223,15 @@ static void Display_LvglLayoutComm(void)
     (void)UiButton(s_row_text[1],286,112,234,48,UI_ACTION_LAB_INTERVAL,0,0x173749);
     s_row_labels[2]=UiLabel("",28,176,744,&lv_font_montserrat_14,UI_COLOR_TEXT);
     s_row_labels[3]=UiLabel("",28,205,744,&lv_font_montserrat_14,UI_COLOR_TEXT);
+    s_row_labels[4]=UiLabel("",28,230,744,&lv_font_montserrat_16,UI_COLOR_ERROR);
     (void)UiButton("Send",26,258,224,52,UI_ACTION_LAB_COMMAND,PX4LITE_LAB_SEND,0x173749);
     (void)UiButton("Start",280,258,224,52,UI_ACTION_LAB_COMMAND,PX4LITE_LAB_START,0x214C36);
     (void)UiButton("Stop",534,258,244,52,UI_ACTION_LAB_COMMAND,PX4LITE_LAB_STOP,0x782538);
+    (void)UiButton("Lab >", 534,112,244,48,UI_ACTION_RADIO_VIEW,UI_RADIO_RUN,0x173749);
+    /* 在本次布局内禁用按钮，不等下一次200ms页面刷新。 */
+    s_comm_tx_blocked = 0U;
+    App_CopyLoraLab(&s_comm_state);
+    UiLabUpdatePower();
   } else {
     s_row_labels[0]=UiLabel("",28,116,744,&lv_font_montserrat_14,UI_COLOR_TEXT);
     s_row_labels[1]=UiLabel("",28,147,344,&lv_font_montserrat_14,UI_COLOR_TEXT);
@@ -2733,9 +3645,9 @@ static void Display_LvglUpdateAlarms(void)
   }
 }
 
-/** @brief 生成自检状态灯的文字与颜色；SD 仅在已挂载时显示可用，诊断页仍保留原始状态。 */
+/** @brief 自检页区分 GNSS 收数异常和断流，SD 仅挂载时可用，诊断页仍保留原始状态。 */
 static const char *UiSelfCheckIndicator(Px4Lite_ModuleId_t id, Px4Lite_Result_t result,
-                                        Px4Lite_State_t state, uint32_t *color)
+                                        Px4Lite_State_t state, uint16_t fault, uint32_t *color)
 {
   if (id == PX4LITE_MODULE_STORAGE) {
     if (result == PX4LITE_OK && Display_MapStorageStateValue(state) == 2U) {
@@ -2747,6 +3659,10 @@ static const char *UiSelfCheckIndicator(Px4Lite_ModuleId_t id, Px4Lite_Result_t 
   }
   *color = UI_COLOR_MUTED;
   if (result != PX4LITE_OK) { return "N/A"; }
+  if (id == PX4LITE_MODULE_GNSS && state == PX4LITE_STATE_OFFLINE && fault == PX4LITE_FAULT_SENSOR_INVALID) {
+    *color = UI_COLOR_WARN;
+    return "RX ERROR";
+  }
   if (state == PX4LITE_STATE_ONLINE) { *color = 0x59CC8A; }
   else if (state == PX4LITE_STATE_STARTING || state == PX4LITE_STATE_DEGRADED) { *color = UI_COLOR_WARN; }
   else if (state == PX4LITE_STATE_OFFLINE || state == PX4LITE_STATE_FAILED) { *color = UI_COLOR_ERROR; }
@@ -2761,7 +3677,8 @@ static void UiUpdateSelfCheckIndicator(uint8_t index)
   Px4Lite_ModuleId_t id = s_modules[index].id;
   Px4Lite_Result_t result = App_GetModuleStatus(id, &status);
   const char *state = UiSelfCheckIndicator(id, result,
-      result == PX4LITE_OK ? status.state : PX4LITE_STATE_UNINITIALIZED, &color);
+      result == PX4LITE_OK ? status.state : PX4LITE_STATE_UNINITIALIZED,
+      result == PX4LITE_OK ? status.fault_code : PX4LITE_FAULT_NONE, &color);
   if (s_state_text[index] != state) {
     s_state_text[index] = state;
     UiText(s_state_labels[index], state);
@@ -2769,16 +3686,28 @@ static void UiUpdateSelfCheckIndicator(uint8_t index)
   }
 }
 
-/** @brief 读取当前活动页面的模块快照，仅在诊断页格式化详细状态。 */
+/** @brief 自检页按模块编号独立轮询，两个周期同时到期时每个快照只读一次。 */
+static void UiRefreshSelfCheck(uint32_t now_ms)
+{
+  uint8_t i;
+  uint8_t gnss_due = (uint8_t)((int32_t)(now_ms - s_next_gnss_status_ms) >= 0);
+  uint8_t others_due = (uint8_t)((int32_t)(now_ms - s_next_status_ms) >= 0);
+  if (!gnss_due && !others_due) { return; }
+  if (gnss_due) { s_next_gnss_status_ms = now_ms + UI_GNSS_STATUS_PERIOD_MS; }
+  if (others_due) { s_next_status_ms = now_ms + UI_STATUS_PERIOD_MS; }
+  for (i = 0U; i < UI_STATUS_COUNT; i++) {
+    if (s_modules[i].id == PX4LITE_MODULE_GNSS ? gnss_due : others_due) {
+      UiUpdateSelfCheckIndicator(i);
+    }
+  }
+}
+
+/** @brief 仅在诊断页格式化模块详细状态及资源统计。 */
 static void Display_LvglUpdateModules(void)
 {
   uint8_t i;
   Px4Lite_ModuleStatus_t status;
-  if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SELF_CHECK) {
-    for (i = 0U; i < UI_STATUS_COUNT; i++) {
-      UiUpdateSelfCheckIndicator(i);
-    }
-  } else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DIAGNOSTICS) {
+  if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DIAGNOSTICS) {
     if (s_diag_view != 0U) {
       App_RuntimeSnapshot_t resources;
       (void)App_CopyRuntimeStats(&resources, s_last_tick_ms);
@@ -2846,6 +3775,31 @@ static void Display_LvglUpdateGnssReadings(void)
   UiText(s_row_labels[1], s_row_text[1]);
 }
 
+/** @brief 模式和校准许可始终取实时状态，主屏 Freeze 只冻结读数。 */
+static void UiBiasRefresh(void)
+{
+  App_AttitudeStatus_t st;
+  uint8_t i, known = (uint8_t)(App_CopyAttitudeStatus(&st) == PX4LITE_OK);
+  uint8_t blocked = (uint8_t)(!known || UiBiasBlocked(&st, 0U));
+  if (!known) { (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Bias N/A"); }
+  else {
+    (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "%s / %s%s", UiBiasName(st.bias_mode),
+                   st.auto_calibrating ? "calibrating" : (st.bias_valid ? "applied" :
+                   (st.bias_mode == PX4LITE_BIAS_OFF ? "raw" : "not set")), st.bias_locked ? " / locked" : "");
+  }
+  UiText(s_row_labels[3], s_row_text[3]);
+  if (blocked == s_bias_disabled) { return; }
+  for (i = UI_NAV_COUNT; i < s_button_used; ++i) {
+    UiButton_t *b = &s_buttons[i];
+    if (b->action != UI_ACTION_ATTITUDE || b->argument != PX4LITE_ATTITUDE_ACTION_BIAS) { continue; }
+    if (blocked) { lv_obj_add_state(b->obj, LV_STATE_DISABLED); }
+    else { lv_obj_clear_state(b->obj, LV_STATE_DISABLED); }
+    lv_obj_set_style_bg_color(b->obj, lv_color_hex(blocked ? 0x38424BU : 0x173749U), 0);
+    s_bias_disabled = blocked;
+    break;
+  }
+}
+
 /** @brief 六轴与年龄出自同一个新鲜 IMU 样本，更新节拍独立于姿态仪。 */
 static void Display_LvglUpdateImuReadings(void)
 {
@@ -2876,7 +3830,8 @@ static void Display_LvglUpdateExperimentModule(Px4Lite_ModuleId_t module)
   uint8_t ready = (uint8_t)(result == PX4LITE_OK &&
                     (status.state == PX4LITE_STATE_ONLINE || status.state == PX4LITE_STATE_DEGRADED));
 
-  s_next_module_page_ms = s_last_tick_ms + 200U;
+  /* 姿态圆圈需等待文字绘制结束，保留该页扩展文字原节拍。 */
+  s_next_module_page_ms = s_last_tick_ms + (module == PX4LITE_MODULE_IMU ? 200U : BUSINESS_DISPLAY_REFRESH_PERIOD_MS);
   if (result == PX4LITE_OK && status.fault_code != PX4LITE_FAULT_NONE) {
     (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Status: %s   Fault 0x%04X", state, (unsigned int)status.fault_code);
   } else { (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Status: %s", state); }
@@ -2885,6 +3840,7 @@ static void Display_LvglUpdateExperimentModule(Px4Lite_ModuleId_t module)
   if (module == PX4LITE_MODULE_GNSS) {
     if (!s_observation_frozen) { Display_LvglUpdateGnssReadings(); }
   } else if (module == PX4LITE_MODULE_IMU) {
+    UiBiasRefresh();
     if (!s_observation_frozen) { Display_LvglUpdateImuReadings(); }
   } else if (module == PX4LITE_MODULE_BARO) {
     if (ready && s_value_valid[DISPLAY_HMI_VAR_PRESSURE]) {
@@ -2946,13 +3902,14 @@ static void UiCommRadioReadback(const Px4Lite_LoRaConfig_t *config, const char *
 /** @brief 原位更新本机链路、自动接收的当前对端及教学发送配置。 */
 static void Display_LvglUpdateComm(void)
 {
-  static const char * const results[]={"STOPPED","RUNNING","Queued","No data","Rate limit","Unavailable","Config busy","Profile mismatch","Error"};
+  static const char * const results[]={"STOPPED","RUNNING","Queued","No data","Rate limit","Unavailable","Config busy","Profile mismatch","Error","TX blocked"};
   static const char * const address[]={"Idle","Writing","Saved","Full","Motor lock","Error"};
   static const char * const radio[]={"Unknown","Busy","Ready","Profile mismatch","Timeout","I/O error","Verify failed"};
   if(s_current_lvgl_page!=DISPLAY_HMI_PAGE_HIDDEN) { return; }
   s_content_pending = 0U;
   s_next_comm_ms = s_last_tick_ms + 200U;
   App_CopyLoraLab(&s_comm_state);
+  if (s_comm_view == UI_COMM_EXPERIMENT && s_radio_view != UI_RADIO_CLOSED) { UiRadioUpdate(); return; }
   if (s_comm_view == UI_COMM_LOCAL) {
     Px4Lite_ModuleStatus_t status;
     App_RemoteNodeView_t peer;
@@ -2985,6 +3942,7 @@ static void Display_LvglUpdateComm(void)
     return;
   }
   if(s_comm_view==UI_COMM_EXPERIMENT) {
+    UiLabUpdatePower();
     (void)UiFormat(s_page_info_text,sizeof(s_page_info_text),"Experiment / %s / %s",s_comm_state.running?"RUNNING":"STOPPED",results[s_comm_state.result]);
     (void)UiFormat(s_row_text[2],UI_ROW_TEXT_LEN,"Queued(lab) %lu   UART(all) %lu   Module idle(all) %lu",(unsigned long)s_comm_state.queued_frames,(unsigned long)s_comm_state.radio.uart_done,(unsigned long)s_comm_state.radio.module_idle);
     (void)UiFormat(s_row_text[3],UI_ROW_TEXT_LEN,"RX(session) %lu   CRC %lu   Drop %lu   Loss est. %.1f%%",(unsigned long)s_comm_state.rx_frames,(unsigned long)s_comm_state.crc_errors,(unsigned long)s_comm_state.rx_drops,s_comm_state.loss_rate_x10/10.0);
@@ -3110,10 +4068,14 @@ Display_Result_t Display_LvglSelfCheck(uint16_t *error_code)
 /** @brief 请求所属显示任务重试硬件，不销毁工作区或清除事件。 */
 void Display_LvglRequestRecover(void) { s_lvgl_display_ready = 0U; }
 
-/** @brief 页面切换/重排的即时服务提示。 */
+/** @brief 在显示任务内读取布局进度和LVGL未完成条带，排空后恢复空闲节拍。 */
 uint8_t Display_LvglNeedsRefresh(void)
 {
-  return (uint8_t)(s_lvgl_display_ready && (s_page_change_requested || s_layout_requested || s_content_pending));
+  lv_disp_t *disp;
+  if (!s_lvgl_display_ready) { return 0U; }
+  if (s_page_change_requested || s_layout_requested || s_layout_stage || s_content_pending || UiValuesPending()) { return 1U; }
+  disp = lv_disp_get_default();
+  return (uint8_t)(disp && disp->inv_p != 0U);
 }
 
 /** @brief 服务触摸及预算化视图；HUD准备不暴露条带，整帧集中提交计入真实耗时。 */
@@ -3148,18 +4110,28 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
       }
     }
     else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_HIDDEN && (s_content_pending || (int32_t)(now_ms-s_next_comm_ms)>=0)) { Display_LvglUpdateComm(); }
+    /* 圆圈在途时将右侧周期文字错峰至提交后，最多延后一个圆圈周期。
+       触摸、换页、告警和冻结切换仍走原路径，长帧不会饿死文字刷新。 */
     else if (!experiment_closed && UiHasExperimentReadings() &&
-             (int32_t)(now_ms - s_next_module_page_ms) >= 0) { Display_LvglUpdateExperimentModule(UiExperimentPageModule()); }
+             (int32_t)(now_ms - s_next_module_page_ms) >= 0 &&
+             (s_current_lvgl_page != DISPLAY_HMI_PAGE_AIRCRAFT || !Display_HudPresent_IsBuilding() ||
+              (uint32_t)(now_ms - s_next_module_page_ms) >= DISPLAY_LVGL_HUD_PERIOD_MS)) {
+      Display_LvglUpdateExperimentModule(UiExperimentPageModule());
+    }
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_OBSERVE && (s_content_pending || (int32_t)(now_ms-s_observe_due_ms)>=0)) { Display_LvglUpdateObservation();s_observe_due_ms=now_ms+200U; }
 #endif
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_RECORD && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateRecording();s_secondary_due_ms=now_ms+200U; }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateSerial();s_secondary_due_ms=now_ms+200U; }
-    else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS && (s_content_pending || (int32_t)(now_ms-s_details_due_ms) >= 0)) { Display_LvglUpdateDetails(); s_details_due_ms = now_ms+200U; }
+    else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS && (s_content_pending || (int32_t)(now_ms-s_details_due_ms) >= 0)) {
+      if (s_imu_view != UI_IMU_CLOSED) { UiImuRefresh(); s_details_due_ms = now_ms + 200U; }
+      else { Display_LvglUpdateDetails(); s_details_due_ms = now_ms + BUSINESS_DISPLAY_REFRESH_PERIOD_MS; }
+    }
 #if PX4LITE_ENABLE_LOCAL_CAPTURE
     else if (!experiment_closed && (s_current_lvgl_page == DISPLAY_HMI_PAGE_INSPECTOR || s_current_lvgl_page == DISPLAY_HMI_PAGE_NMEA) && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms) >= 0)) { Display_LvglUpdateInspector(); s_secondary_due_ms=now_ms+(s_inspector_mode?200U:1000U); }
 #endif
-    else if ((int32_t)(now_ms - s_next_status_ms) >= 0) { Display_LvglUpdateModules(); s_next_status_ms = now_ms + 1000U; }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SELF_CHECK) { UiRefreshSelfCheck(now_ms); }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DIAGNOSTICS && (int32_t)(now_ms - s_next_status_ms) >= 0) { Display_LvglUpdateModules(); s_next_status_ms = now_ms + UI_DIAGNOSTICS_PERIOD_MS; }
   }
   if (UiMotorInputPage()) {
     if (App_IsMotorPowerInhibited() != s_motor_power_inhibited) { UiMotorLockControls(); }
@@ -3264,7 +4236,7 @@ static void Display_LvglApplyValue(Display_HmiVariableId_t id)
     Display_LvglUpdateValueLabel(DISPLAY_HMI_VAR_ATTITUDE_PHASE);
   }
   if ((id == DISPLAY_HMI_VAR_ROLL) || (id == DISPLAY_HMI_VAR_PITCH) || (id == DISPLAY_HMI_VAR_YAW)) {
-    /* 圆圈由独立快照驱动；200ms数字不能把绘制中帧退回旧角度或重新失效尾带。 */
+    /* 圆圈由独立快照驱动，常规数字不能把绘制中帧退回旧角度或重新失效尾带。 */
     if(s_current_lvgl_page!=DISPLAY_HMI_PAGE_AIRCRAFT && s_current_lvgl_page!=DISPLAY_HMI_PAGE_OBSERVE) { lv_obj_add_flag(s_attitude_obj, LV_OBJ_FLAG_HIDDEN); }
   }
 }
@@ -3329,11 +4301,13 @@ Display_Result_t Display_LvglSetPage(Display_HmiPage_t page)
   if (page == DISPLAY_HMI_PAGE_INSPECTOR || page == DISPLAY_HMI_PAGE_NMEA) { return DISPLAY_ERROR; }
 #endif
   if (page <= DISPLAY_HMI_PAGE_ALARM) { s_primary_page = page; }
+  s_imu_view = UI_IMU_CLOSED;
   if (page == DISPLAY_HMI_PAGE_DETAILS) {
     s_details_kind = s_primary_page == DISPLAY_HMI_PAGE_FLIGHT ? UI_DETAILS_POWER :
       (s_primary_page == DISPLAY_HMI_PAGE_DATA ? UI_DETAILS_GNSS :
        (s_primary_page == DISPLAY_HMI_PAGE_MOTOR ? UI_DETAILS_MOTOR : UI_DETAILS_IMU));
   }
+  if (page != DISPLAY_HMI_PAGE_HIDDEN) { s_radio_view = UI_RADIO_CLOSED; }
   s_current_lvgl_page = page;
   s_motor_lock_touch_target = UI_MOTOR_LOCK_TOUCH_NONE;
   LvPortDisp_AbortHudFrame();

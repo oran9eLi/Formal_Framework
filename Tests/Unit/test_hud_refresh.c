@@ -144,16 +144,16 @@ static void FinishFrame(void) { s_fake_disp.inv_p = 0U; }
 /** @brief 显式推进真实毫秒，App替身验证时基一致。 */
 static void Service(uint32_t ms) { s_now = ms; Display_LvglHudService(ms); }
 
-/** @brief 验证0ms首帧、50ms节流与完整离屏帧，静止不无谓失效。 */
+/** @brief 验证0ms首帧、40ms节流与完整离屏帧，静止不无谓失效。 */
 static void TestCadenceAndDirtyArea(void)
 {
   Reset(); Source(0U, 1230, -450, 17900); Service(0U);
   assert(s_nav_reads == 1U && s_hud_polled && s_hud.ready && s_hud.valid);
   assert(s_hud.roll_deg10 == 123 && s_hud.pitch_deg10 == -45 && s_hud.yaw_deg10 == 1790);
   assert(s_full_invalidations == 1U && s_inner_invalidations == 0U);
-  FinishFrame(); Source(49U, 2000, -450, 17900); Service(49U);
+  FinishFrame(); Source(39U, 2000, -450, 17900); Service(39U);
   assert(s_nav_reads == 1U && s_hud.roll_deg10 == 123);
-  Service(50U);
+  Service(40U);
   assert(s_nav_reads == 2U && s_hud.roll_deg10 == 200);
   assert(s_inner_invalidations == 0U && s_full_invalidations == 2U && s_begin_frames==2U);
   FinishFrame(); Service(100U);
@@ -241,7 +241,7 @@ static void TestTimeBoundaries(void)
   Reset(); Source(UINT32_MAX-20U, 1000, 2000, 3000); Service(UINT32_MAX-20U); FinishFrame();
   Source(10U, 2000, 2000, 3000); Service(10U);
   assert(s_nav_reads == 1U);
-  Service(29U);
+  Service(19U);
   assert(s_nav_reads == 2U && s_hud.roll_deg10 == 200);
   Reset(); Source(100U, 1000, 2000, 3000); Service(300U);
   assert(s_hud.valid);
@@ -311,9 +311,40 @@ static void TestTickGeometry(void)
   printf("HUD tick geometry maximum error %.6f px\n",(double)max_error);
 }
 
+/** @brief 每类待办都必须触发短间隔续绘，最后一个条带提交后恢复空闲节拍。 */
+static void TestPendingWork(void)
+{
+  Reset();
+  s_lvgl_display_ready = 1U;
+  assert(!Display_LvglNeedsRefresh());
+  UiRequestPage(DISPLAY_HMI_PAGE_DATA);
+  assert(Display_LvglNeedsRefresh());
+  s_page_change_requested = 0U;
+  s_layout_requested = 1U;
+  assert(Display_LvglNeedsRefresh());
+  s_layout_requested = 0U;
+  s_layout_stage = 4U;
+  assert(Display_LvglNeedsRefresh());
+  s_layout_stage = 0U;
+  s_content_pending = 1U;
+  assert(Display_LvglNeedsRefresh());
+  s_content_pending = 0U;
+  s_value_pending[0] = 1U;
+  assert(Display_LvglNeedsRefresh());
+  s_value_pending[0] = 0U;
+  s_fake_disp.inv_p = 1U;
+  assert(Display_LvglNeedsRefresh());
+  s_fake_disp.inv_p = 0U;
+  assert(!Display_LvglNeedsRefresh());
+  s_have_display = 0U;
+  assert(!Display_LvglNeedsRefresh());
+  s_lvgl_display_ready = 0U;
+}
+
 /** @brief 独立执行全部快路径场景，无外部设备或动态分配依赖。 */
 int main(void)
 {
+  TestPendingWork();
   TestCadenceAndDirtyArea();
   TestBusyFrameAndLegacyValues();
   TestScopeAndInitialPendingFrame();

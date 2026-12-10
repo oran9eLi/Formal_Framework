@@ -333,7 +333,7 @@ static void TestNmeaAfterPvtStops(void)
 static void TestConfigurationConfirmed(void)
 {
   uint32_t count; static const uint8_t pvt_key[5]={0x07U,0x00U,0x91U,0x20U,0x01U};
-  static const uint8_t sat_key[5]={0x16U,0x00U,0x91U,0x20U,0x01U};
+  static const uint8_t sat_key[5]={0x16U,0x00U,0x91U,0x20U,0x05U};
   Cold();Step(0U);Version(3410U,10U);
   assert(Diag().state==GNSS_LINK_CONFIGURE && Diag().config_step==0U && Diag().config_total==4U && !Diag().config_confirmed);
   assert(sizes[commands_count-1U]==17U && commands[commands_count-1U][3]==0x8AU && memcmp(commands[commands_count-1U]+10,pvt_key,5U)==0);
@@ -342,14 +342,50 @@ static void TestConfigurationConfirmed(void)
   Ack(0x8AU,1U,40U);assert(Diag().config_step==1U && Diag().ack_count==1U);
   count=commands_count;Step(1200U);assert(commands_count==count);Step(1210U);assert(commands_count==count+1U);
   Ack(0x8AU,1U,1220U);Step(2410U);
+  assert(sizes[commands_count-1U]==29U && commands[commands_count-1U][7]==1U);
+  assert(commands[commands_count-1U][14]==0xC8U && commands[commands_count-1U][15]==0U);
+  Ack(0x8AU,1U,2420U);
+  PvtStatus(0U,0U,0U,2900U);PvtStatus(0U,0U,0U,3100U);PvtStatus(0U,0U,0U,3300U);
+  assert(!s_snapshot.fast_stream);
+  PvtStatus(0U,0U,0U,3500U);assert(s_snapshot.fast_stream);Step(3610U);
   assert(sizes[commands_count-1U]==17U && !memcmp(commands[commands_count-1U]+10,sat_key,5U));
-  Ack(0x8AU,1U,2420U);Step(3610U);
-  assert(sizes[commands_count-1U]==29U && commands[commands_count-1U][14]==0xE8U && commands[commands_count-1U][15]==0x03U);
   Pvt(3U,1U,0U,900U,3615U);Ack(0x8AU,1U,3620U);Step(3625U);
   assert(Diag().ack_count==4U && Diag().config_step==4U && !Diag().config_confirmed);
   Pvt(3U,0U,0U,1000U,3630U);
   assert(Diag().config_confirmed && Diag().state==GNSS_LINK_RECEIVING);
   assert(s_snapshot.fix_valid==0U); /* 接入确认不等于定位成功。 */
+  PvtStatus(0U,0U,0U,3830U);PvtStatus(0U,0U,0U,4030U);PvtStatus(0U,0U,0U,4230U);
+  assert(s_snapshot.fast_stream && Diag().config_confirmed);
+  Step(4729U);assert(Diag().config_confirmed);
+  Step(4730U);assert(!Diag().config_confirmed && Diag().state==GNSS_LINK_SCAN);
+  assert(commands[commands_count-1U][2]==0x0AU && commands[commands_count-1U][3]==0x04U);
+  assert(!actual_recoveries && !requested_recoveries);
+}
+
+/** @brief RATE拒绝或3次超时仍配置SAT，且不会伪报整组成功。 */
+static void TestRateRejected(void)
+{
+  unsigned timeout;
+  for (timeout=0U;timeout<2U;++timeout) {
+    uint32_t sent = timeout ? 6020U : 3610U;
+    Cold();Step(0U);Version(1800U,10U);Ack(1U,1U,20U);Step(1210U);Ack(1U,1U,1220U);Step(2410U);
+    if (timeout) { Step(3610U);Step(4810U);Step(6010U); } else { Ack(8U,0U,2420U); }
+    Step(sent);
+    assert(commands[commands_count-1U][3]==1U && commands[commands_count-1U][7]==0x35U && commands[commands_count-1U][9]==1U);
+    Ack(1U,1U,sent+10U);PvtStatus(0U,0U,0U,sent+20U);
+    assert(!Diag().config_confirmed && Diag().state==GNSS_LINK_UNCONFIRMED);
+  }
+}
+
+/** @brief 只有配置确认而实际仍是1Hz时保留慢档，短暂断电重插后重新探测。 */
+static void TestSlowReinsert(void)
+{
+  Cold();Step(0U);Version(1800U,10U);Ack(1U,1U,20U);Step(1210U);Ack(1U,1U,1220U);Step(2410U);
+  Ack(8U,1U,2420U);Step(3610U);Ack(1U,1U,3620U);
+  PvtStatus(0U,0U,0U,3700U);PvtStatus(0U,0U,0U,4700U);Step(6700U);
+  assert(Diag().config_confirmed && !s_snapshot.fast_stream);
+  PvtStatus(0U,0U,0U,6800U);
+  assert(!Diag().config_confirmed && Diag().state==GNSS_LINK_VERSION && s_snapshot.last_rx_ms==6800U);
 }
 
 static void TestNakTimeoutAndIoRecovery(void)
@@ -378,9 +414,11 @@ static void TestLegacyConfigurationAndBudget(void)
   assert(commands[commands_count-1U][3]==1U && sizes[commands_count-1U]==16U);
   assert(commands[commands_count-1U][6]==1U && commands[commands_count-1U][7]==7U && commands[commands_count-1U][9]==1U);
   Ack(1U,1U,30U);Step(1210U);Ack(1U,1U,1220U);Step(2410U);
+  assert(commands[commands_count-1U][3]==8U && commands[commands_count-1U][6]==0xC8U && commands[commands_count-1U][7]==0U);
+  Ack(8U,1U,2420U);Step(3610U);
+  /* 只收到ACK没有实测5Hz时，不能把1Hz的逐星表再降到5秒一次。 */
+  assert(!s_snapshot.fast_stream);
   assert(commands[commands_count-1U][3]==1U && commands[commands_count-1U][7]==0x35U && commands[commands_count-1U][9]==1U);
-  Ack(1U,1U,2420U);Step(3610U);
-  assert(commands[commands_count-1U][3]==8U && commands[commands_count-1U][6]==0xE8U && commands[commands_count-1U][7]==0x03U);
   Cold();memset(bytes,'x',sizeof(bytes));Raw(bytes,sizeof(bytes));Step(0U);assert(Diag().rx_bytes==512U && input_size==88U);
   Step(10U);assert(Diag().rx_bytes==600U && input_size==0U);
   n=Ubx_BuildFrame(0x01U,0x04U,bytes,18U,bytes+100,100U);assert(n==26U);bytes[100+n-1U]^=1U;
@@ -416,6 +454,7 @@ int main(void)
   TestFixedBaudAndWarmInit();TestFixedBaudSurvivesRecovery();TestFrequentErrorsKeepFixedBaud();
   TestFixedBaudRecoveryFailureZeroAndWrap();TestNoDataProbeBackoffAndHotplug();TestFixedBaudCorrectionBusyAndError();
   TestNmeaPassiveAndBinaryIsolation();TestFixedRateAfterLockAndLoss();TestPvtAndDop();
+  TestRateRejected();TestSlowReinsert();
   TestConfigurationConfirmed();TestNakTimeoutAndIoRecovery();TestLegacyConfigurationAndBudget();TestVersionGateAndLegacyPvt();
   puts("GNSS bringup state, dual protocol and measurement tests passed");return 0;
 }

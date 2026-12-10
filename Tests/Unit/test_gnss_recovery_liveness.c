@@ -94,7 +94,8 @@ void Px4Lite_TimeRun(uint32_t now_ms) { (void)now_ms; }
 void Px4Lite_GetImuStats(Px4Lite_FifoStats_t *out) { memset(out, 0, sizeof(*out)); }
 void Px4Lite_AlarmUpdateFromStatuses(const Px4Lite_ModuleStatus_t *s, uint16_t n, uint32_t now)
 { assert(s && n == PX4LITE_MODULE_COUNT); (void)now; }
-void Px4Lite_StartupToneNotifyModuleConnection(uint8_t connected) { (void)connected; }
+static unsigned s_down, s_up; /**< 本场景的断开、恢复入队次数。 */
+void Px4Lite_StartupToneNotifyModuleConnection(uint8_t connected) { if (connected) { s_up++; } else { s_down++; } }
 
 /** @brief 验证真实 owner 停收；独立 topic/通信专项验证这三个出口的内容。 */
 void Px4Lite_InvalidateSensorTopics(Px4Lite_ModuleId_t id)
@@ -110,7 +111,7 @@ static void RecoveryBoard(void)
   Px4Lite_ModuleDescriptor_t descriptor;
   NewBoard(); s_test_clock = 0U; s_test_timer.CNT = s_test_timer.SR = 0U;
   memset(&s_test_topic, 0, sizeof(s_test_topic)); memset(&s_test_health, 0, sizeof(s_test_health));
-  s_test_publishes = 0U;
+  s_test_publishes = 0U; s_down = s_up = 0U;
   s_test_inject_after_status = 0U; s_test_status_injections = 0U;
   s_gnss_last_rx_sequence = 0U; s_gnss_reinit_pending = 0U;
   assert(Px4Lite_ModulesInit() == PX4LITE_OK);
@@ -285,8 +286,154 @@ static void TestIntentionalPauseAndResume(void)
   assert(display.page_module == PX4LITE_MODULE_GNSS && display.page_sequence == 1U && s_test_cues == 2U);
 }
 
+/** @brief 真实USART2接收模型送入室内0星的GGA字节，可独立损坏校验。 */
+static void IndoorGga(uint32_t now, uint8_t bad)
+{
+  static const char body[] = "GNGGA,093015.00,,,,,0,00,99.99,,,,,,";
+  unsigned i, checksum = bad;
+  char packet[80];
+  int n;
+  for (i = 0U; body[i]; ++i) { checksum ^= (uint8_t)body[i]; }
+  n = snprintf(packet, sizeof(packet), "$%s*%02X\r\n", body, checksum);
+  assert(n > 0 && (unsigned)n < sizeof(packet));
+  Wire((const uint8_t *)packet, (uint16_t)n);
+  RecoverySensor(now);
+}
+
+/**
+ * @brief 5Hz室内PVT或1Hz室内GGA连续接收，两个相隔50ms的FE落在同一帧间隙。
+ * @details 重建完成当拍已错过线上帧，下一周期才有新数据。恢复后的导航流持续
+ *          满2秒再注入第二对FE，验证快速重试资格恢复且没有伪造接收、红灯或声光。
+ */
+static void TestIndoorPairedUartFaults(uint32_t period)
+{
+  uint8_t pvt[92] = {0U};
+  uint32_t t, frames = 0U, last = 0U;
+  const uint32_t first = 4000U + period - 100U;
+  const uint32_t second = 4000U + 2U * period + 2000U + period - 100U;
+  RecoveryBoard();
+  for (t = 0U; t <= 11000U; t += 10U) {
+    if (t == first || t == first + 50U || t == second || t == second + 50U) {
+      assert(Info().initialized);
+      UartFault();
+    }
+    if (t % period == 0U && Info().initialized) {
+      if (period == 200U) { RecoveryUbx(1U, 7U, pvt, sizeof(pvt), t); }
+      else { IndoorGga(t, 0U); }
+      ++frames;
+      last = t;
+    } else { RecoverySensor(t); }
+    assert(s_test_publishes == frames && s_test_topic.last_rx_ms == last);
+    if (t == first + 100U || t == second + 100U) {
+      assert(Info().initialized && Info().recoveries == (t == first + 100U ? 2U : 4U));
+      assert(last == t - period);
+    }
+    if (t % 100U != 0U) { continue; }
+    RecoveryHealth(t);
+    assert(s_test_health.module_state[PX4LITE_MODULE_GNSS] == PX4LITE_STATE_DEGRADED);
+    assert(s_status[PX4LITE_MODULE_GNSS].fault_code == PX4LITE_FAULT_SENSOR_NO_FIX);
+    assert(!s_down && !s_up);
+  }
+  assert(Info().uart_errors == 4U && Info().recoveries == 4U);
+  assert(frames == 11000U / period + 1U - 2U);
+}
+
+/** @brief 只有合法配置应答持续2秒，没有导航流时不得重新获得快速重试资格。 */
+static void TestAckCannotRearmUartRetry(void)
+{
+  uint8_t ack[2] = {6U, 1U};
+  uint32_t t;
+  RecoveryBoard();
+  UartFault(); RecoverySensor(0U);
+  UartFault(); RecoverySensor(100U);
+  assert(Info().recoveries == 2U);
+  for (t = 200U; t <= 2200U; t += 200U) { RecoveryUbx(5U, 1U, ack, sizeof(ack), t); }
+  UartFault(); RecoverySensor(2300U);
+  assert(Info().recoveries == 3U);
+  UartFault(); RecoverySensor(2400U);
+  assert(!Info().initialized && Info().recoveries == 3U);
+  RecoverySensor(4300U);
+  assert(Info().initialized && Info().recoveries == 4U);
+}
+
+/** @brief 模拟10ms采集、100ms健康时钟。5Hz零星不断开，拔出后500ms判红，300ms后仅响一次。 */
+static void TestFastIndoorUnplug(void)
+{
+  uint32_t t;
+  uint8_t pvt[92] = {0U};
+  RecoveryBoard();
+  for (t = 0U; t <= 5200U; t += 10U) {
+    if (t <= 4000U && t % 200U == 0U) { RecoveryUbx(1U, 7U, pvt, sizeof(pvt), t); }
+    else { RecoverySensor(t); }
+    if (t % 100U) { continue; }
+    RecoveryHealth(t);
+    assert(s_status[PX4LITE_MODULE_GNSS].fault_code == (t < 4500U ? PX4LITE_FAULT_SENSOR_NO_FIX : PX4LITE_FAULT_SENSOR_OFFLINE));
+    assert(s_down == (unsigned)(t >= 4800U) && !s_up);
+  }
+  /* 重插后每秒一个GGA，第一帧恢复，无快档继承。 */
+  for (t = 5300U; t <= 9800U; t += 100U) {
+    if ((t-5300U)%1000U == 0U) { IndoorGga(t, 0U); } else { RecoverySensor(t); }
+    RecoveryHealth(t);
+    assert(!s_test_topic.fast_stream && s_status[PX4LITE_MODULE_GNSS].fault_code == PX4LITE_FAULT_SENSOR_NO_FIX);
+  }
+  assert(s_down == 1U && s_up == 1U);
+}
+
+/** @brief GGA校验损坏时保留错误事实，不伪造新测量或反复响；真正静默才报拔出。 */
+static void TestBadFramesThenSilence(void)
+{
+  uint32_t t;
+  RecoveryBoard();
+  for (t = 0U; t <= 7000U; t += 100U) {
+    if (t%200U == 0U) { IndoorGga(t, (uint8_t)(t > 4000U)); } else { RecoverySensor(t); }
+    RecoveryHealth(t);
+    if (t >= 4500U) {
+      assert(s_status[PX4LITE_MODULE_GNSS].fault_code == PX4LITE_FAULT_SENSOR_INVALID);
+      assert(s_test_topic.last_rx_ms == 4000U && s_test_publishes == 21U);
+    }
+    assert(!s_up && !s_down);
+  }
+  RecoveryHealth(7499U);assert(s_status[PX4LITE_MODULE_GNSS].fault_code == PX4LITE_FAULT_SENSOR_INVALID);
+  RecoveryHealth(7500U);assert(s_status[PX4LITE_MODULE_GNSS].fault_code == PX4LITE_FAULT_SENSOR_OFFLINE);
+  RecoveryHealth(7800U);assert(s_down == 1U && !s_up);
+}
+
+/** @brief ACK突发、起点为0和回绕均不能误判速率；有效GGA跨回绕仍可锁定快档。 */
+static void TestRateEvidence(void)
+{
+  unsigned i;
+  uint8_t ack[2] = {6U, 1U};
+  RecoveryBoard();
+  for (i = 0U; i < 12U; ++i) { RecoveryUbx(5U,1U,ack,sizeof(ack),i*200U); assert(!s_test_topic.fast_stream); }
+  RecoveryBoard();
+  for (i = 0U; i < 4U; ++i) { IndoorGga(UINT32_MAX-399U+i*200U,0U); }
+  assert(s_test_topic.fast_stream);
+  RecoveryHealth(699U);assert(s_status[PX4LITE_MODULE_GNSS].state == PX4LITE_STATE_DEGRADED);
+  RecoveryHealth(700U);assert(s_status[PX4LITE_MODULE_GNSS].state == PX4LITE_STATE_OFFLINE);
+}
+
+/** @brief 3秒一条合法零星帧：保留掉线事实，孤立收数不能循环触发断开和恢复音。 */
+static void TestSparseRecovery(void)
+{
+  uint32_t t;
+  RecoveryBoard();
+  for (t = 0U; t <= 16000U; t += 100U) {
+    if ((t <= 4000U && t%1000U == 0U) || (t >= 7000U && (t-4000U)%3000U == 0U)) {
+      IndoorGga(t,0U);
+    } else { RecoverySensor(t); }
+    RecoveryHealth(t);
+  }
+  assert(s_down == 1U && s_up == 0U);
+  IndoorGga(17000U,0U); RecoveryHealth(17000U);
+  assert(s_down == 1U && s_up == 1U);
+}
+
 int main(void)
 {
+  TestIndoorPairedUartFaults(200U); TestIndoorPairedUartFaults(1000U);
+  TestAckCannotRearmUartRetry();
+  TestSparseRecovery();
+  TestFastIndoorUnplug();TestBadFramesThenSilence();TestRateEvidence();
   TestStaleRecoveryCallback(); TestPendingRecoveryWithCompleteFrame(); TestPendingRecoveryWithHalfFrame();
   TestActualWarmResetSequence(); TestUnknownUbxLiveness(); TestBadCrcRemainsOffline(); TestFutureTimestamp();
   TestIntentionalPauseAndResume();

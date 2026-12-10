@@ -68,6 +68,8 @@ BaseType_t xTaskCreate(void (*fn)(void *),const char *name,uint16_t words,void *
 #undef DEBUG_POWER_MONITOR_ENABLE
 #define DEBUG_POWER_MONITOR_ENABLE 0U
 #if defined(TEST_RAW_MONITOR_DISABLED) && TEST_RAW_MONITOR_DISABLED
+#undef DEBUG_GNSS_LINK_MONITOR_ENABLE
+#define DEBUG_GNSS_LINK_MONITOR_ENABLE 0U
 #undef DEBUG_GNSS_MONITOR_ENABLE
 #define DEBUG_GNSS_MONITOR_ENABLE 0U
 #endif
@@ -224,7 +226,7 @@ static void TestTaskRateAndNoMeasurement(void)
 int main(void)
 {
   TestAdapter();Reset();assert(DebugService_CreateTask()==pdPASS);
-#if DEBUG_PERIODIC_SERVICE_ENABLE
+#if DEBUG_PERIODIC_SERVICE_ENABLE || DEBUG_GNSS_LINK_ACTIVE
   assert(s_task_creations==1U);
 #else
   assert(s_task_creations==0U);

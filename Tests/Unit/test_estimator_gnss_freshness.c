@@ -8,6 +8,7 @@ typedef int BaseType_t;
 typedef void *TaskHandle_t;
 #include "../../Framework/Src/px4lite_modules.c"
 #include "../../Framework/Src/px4lite_attitude.c"
+#include "../../Framework/Src/px4lite_imu_lab.c"
 #include "../../Framework/Src/px4lite_local_msglog.c"
 static Px4Lite_SensorGnss_t gnss_input;
 static Px4Lite_SensorImu_t imu_input;

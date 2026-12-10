@@ -12,14 +12,22 @@
  * Examples:
  * - Stack only: enable DEBUG_STACK_MONITOR_ENABLE.
  * - GNSS plus stack usage: enable both STACK and GNSS.
- * - GNSS only: enable DEBUG_GNSS_MONITOR_ENABLE.
+ * - GNSS link counters only: enable DEBUG_GNSS_LINK_MONITOR_ENABLE.
+ * - GNSS measurements and raw frames: enable DEBUG_GNSS_MONITOR_ENABLE.
  *
  * Future sensor and communication monitors shall follow the same pattern.
  */
 #define DEBUG_BOOT_LOG_ENABLE         1U
 #define DEBUG_BUSINESS_LOG_ENABLE     0U
 
-/* 交付默认保留启动日志，周期监控按模块独立启用；仅读取既有缓存。 */
+/* 本次排查默认每秒打印两行接收计数。旧构建显式指定完整监控开关时保留原行为。 */
+#ifndef DEBUG_GNSS_LINK_MONITOR_ENABLE
+#ifdef DEBUG_GNSS_MONITOR_ENABLE
+#define DEBUG_GNSS_LINK_MONITOR_ENABLE 0U
+#else
+#define DEBUG_GNSS_LINK_MONITOR_ENABLE 1U
+#endif
+#endif
 #ifndef DEBUG_STACK_MONITOR_ENABLE
 #define DEBUG_STACK_MONITOR_ENABLE    0U
 #endif

@@ -20,7 +20,7 @@ typedef struct {
   uint32_t uart_done; /**< 本次上电 UART TC 次数，包括基础/实验/配置命令。 */
   uint32_t module_idle; /**< 正常发送后 AUX 空闲计数，不证明对端收到。 */
   uint8_t busy; /**< 1 表示正在配置。 */
-  uint8_t ready; /**< 1 表示课堂参数有效且已回到正常模式。 */
+  uint8_t ready; /**< 基础参数和正常模式有效，发射另须通过 Lora_E22_ConfigReady 的功率检查。 */
   uint8_t channel_known; /**< 1 表示信道及其余实际参数来自同一次有效读回。 */
   uint8_t channel; /**< 模块实际信道，范围 0..83；未知时不展示数值。 */
   uint32_t center_khz; /**< 信道中心频率，kHz。 */
@@ -33,6 +33,9 @@ typedef struct {
   uint8_t tx_power_dbm; /**< E22-400T30D 发射功率档位，dBm。 */
   uint8_t fixed_transmission; /**< 1 为定点传输，0 为透明传输。 */
   Lora_ConfigResult_t result; /**< 最近事务结果。 */
+  uint8_t fixed_verified; /**< 当前定点预设已独立读回，并已确认退回工作模式。 */
+  uint8_t lbt_enabled; /**< 有效读回的发送前监听位，1 开启、0 关闭。 */
+  uint8_t test_profile; /**< 仅 fixed_verified 有效时使用，0 基准、1 监听、2 低速、3 小分包。 */
 } Lora_ConfigSnapshot_t;
 /** @brief 每次硬件初始化后启动只读校验，不自动改写参数。 */
 void Lora_E22_ConfigInit(uint32_t now_ms);
@@ -40,11 +43,18 @@ void Lora_E22_ConfigInit(uint32_t now_ms);
 void Lora_E22_ConfigInvalidate(void);
 /** @brief 请求只写 CH 寄存器；0 接受，1 忙，-1 参数或基础配置不满足。 */
 int32_t Lora_E22_ConfigRequest(uint8_t channel,uint32_t now_ms);
+/** @brief 申请临时定点预设或恢复透明基准，不写入密钥或非易失存储。
+ * @param fixed 1 进入定点试验，0 恢复透明基准。
+ * @param profile 0 基准、1 监听、2 低速、3 小分包；恢复时忽略。
+ * @param now_ms 当前系统毫秒时间。
+ * @return 0 已受理、1 正忙、-1 请求无效或会话不可用。最终结果取完成快照。
+ */
+int32_t Lora_E22_ConfigTestProfile(uint8_t fixed, uint8_t profile, uint32_t now_ms);
 /** @brief 有界事务推进；1 忙、0 空闲、-1 正常模式不可确认，需恢复。 */
 int32_t Lora_E22_ConfigService(uint32_t now_ms);
 /** @brief 获取配置忙标志。 */
 uint8_t Lora_E22_ConfigBusy(void);
-/** @brief 正常发送准入，配置期间或校验失败为 0。 */
+/** @brief 无线发送准入，配置期间、校验失败、功率未知或超限均为 0。 */
 uint8_t Lora_E22_ConfigReady(void);
 /** @brief 复制配置事实，调用者不得修改驱动状态。 */
 void Lora_E22_CopyConfig(Lora_ConfigSnapshot_t *out);

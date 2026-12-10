@@ -1,6 +1,6 @@
 /**
  * @file test_rpi_feedback.c
- * @brief 真实声光owner的命令/模块四类事件旋律、混合FIFO和故障隔离回归。
+ * @brief 真实声光owner的命令旋律、模块静音灯效、混合FIFO和故障隔离回归。
  * @details 不启动RTOS；IO替身禁止临界区硬件操作；host不代替实际声光验收。
  */
 #include <assert.h>
@@ -200,41 +200,41 @@ static void TestStartupBuzzerInitFailure(void)
 }
 #endif
 #if PX4LITE_ENABLE_MODULE_CONNECTION_FEEDBACK
-/** @brief 用户已确认的插入/拔出两音时间轴，包含尾静音相位起点。 */
-static const uint16_t connected_hz[]={1047U,0U,2093U,0U};
+/** @brief 模块插拔的原灯效时间轴，包含尾部熄灯相位起点。 */
 static const uint16_t connected_at[]={0U,80U,120U,300U};
-static const uint16_t disconnected_hz[]={2093U,0U,1047U,0U};
 static const uint16_t disconnected_at[]={0U,140U,200U,400U};
 static uint32_t ModuleDuration(uint8_t connected)
 { return (connected?300U:400U)+PX4LITE_RPI_FEEDBACK_TAIL_MS; }
-/** @brief 只依据实际平台频率/颜色和公开kind验证模块旋律，不把模块事件当命令结果。 */
+/** @brief 验证每一相位的实际静音与原灯色，模块事件不能冒充命令结果。 */
 static void PlayModule(Clock c,uint32_t start,uint8_t connected)
 {
-  const uint16_t *hz=connected?connected_hz:disconnected_hz;
   const uint16_t *at=connected?connected_at:disconnected_at;
   uint8_t kind=connected?PX4LITE_FEEDBACK_MODULE_CONNECTED:PX4LITE_FEEDBACK_MODULE_DISCONNECTED;
   unsigned i;
   for(i=0U;i<4U;i++) {
-    if(i) { At(c,start+at[i]-1U);assert(m.hz==hz[i-1U]); }
-    At(c,start+at[i]);assert(m.hz==hz[i] && Status().feedback_active && Status().feedback_kind==kind);
+    if(i) { At(c,start+at[i]-1U);assert(!m.hz); }
+    At(c,start+at[i]);assert(!m.hz && Status().feedback_active && Status().feedback_kind==kind);
     assert(!Status().feedback_succeeded);
 #if PX4LITE_ENABLE_STARTUP_RGB
-    if(!hz[i]) { assert(!(m.rgb[0]|m.rgb[1]|m.rgb[2])); }
-    else if(connected) { assert(m.rgb[0]==0U && m.rgb[1]>=16U && m.rgb[1]<=48U && m.rgb[2]>=32U && m.rgb[2]<=48U); }
+    if(i & 1U) { assert(!(m.rgb[0]|m.rgb[1]|m.rgb[2])); }
+    else if(connected) { assert(m.rgb[0]==0U && m.rgb[1]==(i?48U:16U) && m.rgb[2]==(i?32U:48U)); }
     else { assert(m.rgb[0]==12U && m.rgb[1]==4U && m.rgb[2]==0U); }
 #endif
   }
   At(c,start+ModuleDuration(connected)-1U);assert(Status().feedback_active && !m.hz);
   At(c,start+ModuleDuration(connected));assert(!Status().feedback_active && !m.hz && Status().feedback_kind==kind);
 }
-/** @brief 精确插拔旋律、通知无IO及未知bool值只能按中断处理。 */
+/** @brief 插拔全程不得初始化或写蜂鸣器，未知bool值仍按中断处理。 */
 static void TestModulePatterns(void)
 {
-  Clock c=Begin(100000000U,100000U);unsigned tones=m.tones,colors=m.colors;
+  Clock c=Begin(100000000U,100000U);unsigned tones=m.tones,colors=m.colors,bi=m.bi;
   assert(Status().feedback_kind==PX4LITE_FEEDBACK_NONE);
   Px4Lite_StartupToneNotifyModuleConnection(1U);assert(m.tones==tones && m.colors==colors);PlayModule(c,0U,1U);
+  assert(m.tones==tones && m.bi==bi);
   c=Begin(110000000U,110000U);Px4Lite_StartupToneNotifyModuleConnection(0U);PlayModule(c,0U,0U);
+  assert(m.tones==tones && m.bi==bi);
   c=Begin(120000000U,120000U);Px4Lite_StartupToneNotifyModuleConnection(2U);PlayModule(c,0U,0U);
+  assert(m.tones==tones && m.bi==bi);
 }
 /** @brief 初始化前插拔事件保留，原启动旋律优先；Tone0首事件才访问输出。 */
 static void TestModuleStartupAndLateWrap(void)
@@ -252,7 +252,7 @@ static void TestModuleStartupAndLateWrap(void)
 #endif
   PlayModule(c,0U,1U);PlayModule(c,ModuleDuration(1U)+10U,0U);
   c=Begin(UINT32_MAX-2700000U,UINT32_MAX-2700U);Px4Lite_StartupToneNotifyModuleConnection(0U);
-  for(i=0U;i<4U;i++) { At(c,i*700U);assert(m.hz==disconnected_hz[i] && Status().feedback_active); }
+  for(i=0U;i<4U;i++) { At(c,i*700U);assert(!m.hz && Status().feedback_active); }
   At(c,2800U);assert(!Status().feedback_active);
 }
 /** @brief 插拔可独立填满8项，队满只丢提示；读写索引回绕保留顺序。 */
@@ -265,7 +265,9 @@ static void TestModuleQueueAndFailure(void)
   }
   assert(Status().feedback_received==before.feedback_received+10U && Status().feedback_dropped==before.feedback_dropped+2U);
   c=Begin(150000000U,150000U);m.tone_result=PX4LITE_IO_ERROR;
-  Px4Lite_StartupToneNotifyModuleConnection(1U);At(c,0U);assert(!m.hz && Status().feedback_buzzer_errors);
+  before=Status();
+  Px4Lite_StartupToneNotifyModuleConnection(1U);At(c,0U);
+  assert(!m.hz && Status().feedback_buzzer_errors==before.feedback_buzzer_errors);
 #if PX4LITE_ENABLE_STARTUP_RGB
   assert(m.rgb[2]==48U && m.rgb[1]==16U);
 #endif
@@ -274,20 +276,20 @@ static void TestModuleQueueAndFailure(void)
   Px4Lite_StartupToneNotifyModuleConnection(0U);PlayModule(c,2100U,0U);
 }
 #if PX4LITE_ENABLE_STARTUP_RGB
-/** @brief 单独模块功能下RGB BUSY不覆盖DMA，错误不挡声音，恢复仍只发送当前颜色。 */
+/** @brief RGB BUSY不覆盖DMA，RGB故障不触发声音，恢复仍只发送当前颜色。 */
 static void TestModuleRgbFailureAndAmbient(void)
 {
   Clock c=Begin(155000000U,155000U);unsigned i,colors=m.colors,ri;
   uint32_t errors=Status().rgb_error_count;
   m.service_result=PX4LITE_BUSY;Px4Lite_StartupToneNotifyModuleConnection(0U);At(c,0U);
-  assert(m.hz==2093U && m.colors==colors && Status().feedback_kind==PX4LITE_FEEDBACK_MODULE_DISCONNECTED);
+  assert(!m.hz && m.colors==colors && Status().feedback_kind==PX4LITE_FEEDBACK_MODULE_DISCONNECTED);
   m.service_result=PX4LITE_OK;At(c,20U);assert(m.rgb[0]==12U && m.rgb[1]==4U);
-  for(i=1U;i<4U;i++) { At(c,disconnected_at[i]);assert(m.hz==disconnected_hz[i]); }
+  for(i=1U;i<4U;i++) { At(c,disconnected_at[i]);assert(!m.hz); }
   At(c,ModuleDuration(0U));c.us+=1000000U;c.ms+=1000U;
   m.service_result=PX4LITE_IO_ERROR;Px4Lite_StartupToneNotifyModuleConnection(1U);At(c,0U);ri=m.ri;
-  assert(m.hz==1047U && Status().rgb_error_count==errors+1U);
+  assert(!m.hz && Status().rgb_error_count==errors+1U);
   m.service_result=PX4LITE_OK;
-  for(i=1U;i<4U;i++) { At(c,connected_at[i]);assert(m.hz==connected_hz[i] && m.ri==ri); }
+  for(i=1U;i<4U;i++) { At(c,connected_at[i]);assert(!m.hz && m.ri==ri); }
   At(c,ModuleDuration(1U));At(c,2000U);assert(m.ri==ri+1U && Status().rgb_ready);
 #if PX4LITE_ENABLE_STARTUP_TONE
   {
@@ -342,7 +344,7 @@ int main(void)
 #if PX4LITE_ENABLE_RPI_COMMAND_FEEDBACK
   TestFourKindsMixedQueue();
 #endif
-  puts("Module feedback: selected insert/remove notes+timing / blue-cyan vs dim-orange / independent switch / FIFO+overflow / startup+wrap / command-kind separation PASS");
+  puts("Module feedback: silent insert/remove / blue-cyan vs dim-orange / independent switch / FIFO+overflow / startup+wrap / command-kind separation PASS");
 #else
   {
     Clock c=Begin(170000000U,170000U);unsigned tones=m.tones;uint32_t received=Status().feedback_received;

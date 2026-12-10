@@ -73,7 +73,12 @@ static void Play(uint8_t kind,uint16_t first_hz,unsigned received,unsigned remai
   Px4Lite_StartupToneStatus_t status=Sensor();unsigned guard=0U;
   assert(status.feedback_received==received && status.feedback_active && status.feedback_kind==kind);
   assert(s_audio_frequency==first_hz);
-  while(status.feedback_active) { assert(++guard<100U);status=Advance(PX4LITE_CONTROL_PERIOD_MS); }
+  while(status.feedback_active) {
+    assert(++guard<100U);status=Advance(PX4LITE_CONTROL_PERIOD_MS);
+    if(kind==PX4LITE_FEEDBACK_MODULE_CONNECTED || kind==PX4LITE_FEEDBACK_MODULE_DISCONNECTED) {
+      assert(!s_audio_frequency);
+    }
+  }
   assert(status.feedback_pending==remaining && status.feedback_received==received && s_audio_frequency==0U);
 }
 /** @brief 新结果通知不能修改控制输出、COMMAND_ACK或从当前上下文驱动声光。 */
@@ -153,9 +158,9 @@ int main(void)
 #endif
 
   /* 原模块提示不依赖命令结果来源；此处直接注入已有Health的通知边界。 */
-  Px4Lite_StartupToneNotifyModuleConnection(1U);Play(PX4LITE_FEEDBACK_MODULE_CONNECTED,1047U,++received,0U);
+  Px4Lite_StartupToneNotifyModuleConnection(1U);Play(PX4LITE_FEEDBACK_MODULE_CONNECTED,0U,++received,0U);
   Px4Lite_StartupToneNotifyModuleConnection(0U);TestAdvance(PX4LITE_CONTROL_PERIOD_MS);
-  Play(PX4LITE_FEEDBACK_MODULE_DISCONNECTED,2093U,++received,0U);
+  Play(PX4LITE_FEEDBACK_MODULE_DISCONNECTED,0U,++received,0U);
   assert(!s_test_scheduler_depth && !s_test_critical_depth);
   printf("Pi result integration: real Command+Control+Baud+player / execution+ACK retained / one source only / same-value notifications independent / module cues preserved PASS source_pi=%u feedback=%u\n",
     (unsigned)PX4LITE_RPI_RESULT_SOURCE_PI,(unsigned)PX4LITE_ENABLE_RPI_COMMAND_FEEDBACK);

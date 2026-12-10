@@ -1135,6 +1135,24 @@ Px4Lite_Result_t App_CopyAttitudeStatus(App_AttitudeStatus_t *out)
   return Px4Lite_CopyAttitudeStatus(out);
 }
 
+/** @brief 本机 IMU 测量只排队命令，不直接写入解算状态。 */
+Px4Lite_Result_t App_RequestImuLab(const Px4Lite_ImuLabRequest_t *request)
+{
+  return Px4Lite_RequestImuLab(request);
+}
+
+/** @brief 测量结果只读副本，时间、角度均与原始测量对应，不叠加显示零偏。 */
+Px4Lite_Result_t App_CopyImuLab(uint8_t group, Px4Lite_ImuLabView_t *out, uint32_t now_ms)
+{
+  return Px4Lite_CopyImuLab(group, out, now_ms);
+}
+
+/** @brief 只复制一帧历史记录，读取不改变实时、锁存或统计状态。 */
+Px4Lite_Result_t App_CopyImuRecord(uint8_t index, Px4Lite_ImuLabFrame_t *out)
+{
+  return Px4Lite_CopyImuRecord(index, out);
+}
+
 Px4Lite_RemoteMode_t App_GetRemoteDisplayMode(void)
 {
   return PX4LITE_REMOTE_MODE_LOCAL;

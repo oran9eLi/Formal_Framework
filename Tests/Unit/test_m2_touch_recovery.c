@@ -6,12 +6,30 @@
 #include "../../Display/Src/display_gt911.c"
 static unsigned registrations, register_fail;
 static lv_indev_t fake_indev;
+static lv_timer_t read_timer;
+static unsigned timer_fail, period_changes;
 static unsigned cancelled;
 static uint8_t touch_info = 0x81U;
 /** @brief 记录硬件异常造成的手势取消，正常释放应仍能产生点击。 */
 void lv_indev_wait_release(lv_indev_t *indev) { assert(indev == &fake_indev); cancelled++; }
 void lv_indev_drv_init(lv_indev_drv_t *d) { memset(d,0,sizeof(*d)); }
-lv_indev_t *lv_indev_drv_register(lv_indev_drv_t *d) { (void)d;registrations++;return register_fail?0:&fake_indev; }
+/** @brief 模拟本版 LVGL 先注册输入，再为输入驱动分配默认15ms的读取定时器。 */
+lv_indev_t *lv_indev_drv_register(lv_indev_drv_t *d)
+{
+  registrations++;
+  assert(d->type == LV_INDEV_TYPE_POINTER && d->read_cb == LvPortIndev_Read);
+  if (register_fail) { return 0; }
+  read_timer.period = 15U;
+  d->read_timer = timer_fail ? 0 : &read_timer;
+  return &fake_indev;
+}
+/** @brief 仅允许修改触摸设备专属定时器。 */
+void lv_timer_set_period(lv_timer_t *timer, uint32_t period)
+{
+  assert(timer == &read_timer);
+  timer->period = period;
+  period_changes++;
+}
 static unsigned present, read_fail, write_fail, init_calls, reads;
 static uint8_t valid_addr=0x14;
 BSP_TouchPortResult_t BSP_TouchPort_Init(void) { init_calls++;return BSP_TOUCH_PORT_OK; }
@@ -38,6 +56,7 @@ int main(void) {
   lv_indev_data_t data;Display_Gt911Status_t status;uint32_t deadline;unsigned old_reads;
   assert(LvPortIndev_Init()==1 && registrations==1);
   assert(LvPortIndev_Init()==1 && registrations==1);
+  assert(LvPortIndev_IsRegistered() && read_timer.period==10U && period_changes==1U);
   Advance(0,400);Display_Gt911_GetStatus(&status);
   assert(!status.ready && status.recovering && s_gt911_phase==GT911_BACKOFF);
   assert(init_calls==1 && registrations==1);
@@ -64,5 +83,11 @@ int main(void) {
   s_indev=0;s_registration_attempted=0;register_fail=1;
   assert(LvPortIndev_Init()==0 && registrations==2);
   assert(LvPortIndev_Init()==0 && registrations==2);
-  puts("m2_touch_recovery: PASS (startup absent, hotplug, read/write failure, both addresses, retry/wrap)");return 0;
+  assert(!LvPortIndev_IsRegistered() && period_changes==1U);
+  /* 输入对象已注册但定时器分配失败，必须上报不可用且不能重复注册。 */
+  s_registration_attempted=0;register_fail=0;timer_fail=1;
+  assert(LvPortIndev_Init()==0 && registrations==3 && s_indev==&fake_indev);
+  assert(LvPortIndev_Init()==0 && registrations==3 && !LvPortIndev_IsRegistered());
+  assert(period_changes==1U);
+  puts("m2_touch_recovery: PASS (10ms input timer, partial registration, startup absent, hotplug, read/write failure, both addresses, retry/wrap)");return 0;
 }

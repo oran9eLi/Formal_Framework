@@ -66,6 +66,23 @@ Px4Lite_Result_t Px4Lite_MavlinkTxInit(uint32_t now_ms);
  */
 Px4Lite_Result_t Px4Lite_MavlinkTxRun(uint32_t now_ms);
 
+#define PX4LITE_LORA_TEST_TUNNEL_TYPE 0x8050U /**< 课堂单包测试专用的本地 MAVLink2 TUNNEL 类型。 */
+
+/**
+ * @brief CommTask 向已配置定点传输的 E22 提交本轮的一帧测试数据，不调度其他消息。
+ * @param[in] target 无线目标地址，1 为 A，2 为 B，0xFFFF 为广播。
+ * @param[in] channel 目标信道，限 23、26、29、32。
+ * @param[in] length 完整 MAVLink2 帧长度，32/64/96/128 字节，另有 3 字节 E22 前缀。
+ * @param[in] round_id 本轮标识，由调用者分配。
+ * @param[in] sequence 轮内序号，由调用者在成功提交后推进。
+ * @param[in] now_ms 本机提交时间，单位 ms。
+ * @return OK 仅表示驱动已接受；禁发返回 NOT_READY，链路忙返回 BUSY，参数错误返回 INVALID_PARAM。
+ * @details TUNNEL 用户区偏移 0 为本机系统号，1 为目标码 1/2/255，2、6、10 分别为
+ *          小端 uint32 轮号、序号、毫秒时间，14 为完整帧长，15 起填充 0xA5。
+ */
+Px4Lite_Result_t Px4Lite_MavlinkSendLabTest(uint16_t target, uint8_t channel, uint16_t length,
+                                          uint32_t round_id, uint32_t sequence, uint32_t now_ms);
+
 /**
  * @brief 调度树莓派专属出口(LORASTAT/RIDSTAT/告警表/日志表)一帧。
  *

@@ -1,6 +1,6 @@
 /**
  * @file px4lite_startup_tone.h
- * @brief Framework层CNS动作、启动旋律、渐变、命令结果及模块连接声光的单owner服务。
+ * @brief Framework层CNS动作、启动旋律、渐变、命令结果及模块连接灯效的单owner服务。
  * @details sensor是唯一写者；通过Platform输出，不包含BSP/HAL。
  *          调用者只登记有界结果事件；所有硬件输出仍由sensor推进，不替代物理动作验收。
  */
@@ -21,8 +21,8 @@ typedef enum {
 typedef enum {
   PX4LITE_FEEDBACK_COMMAND_FAILED = 0, /**< 命令未执行/失败，低音三音。 */
   PX4LITE_FEEDBACK_COMMAND_SUCCEEDED = 1, /**< 命令执行成功，高音四音。 */
-  PX4LITE_FEEDBACK_MODULE_CONNECTED = 2, /**< 模块连接恢复，上扬双音。 */
-  PX4LITE_FEEDBACK_MODULE_DISCONNECTED = 3, /**< 模块连接中断，下行双音。 */
+  PX4LITE_FEEDBACK_MODULE_CONNECTED = 2, /**< 模块连接恢复，蓝青双闪，静音。 */
+  PX4LITE_FEEDBACK_MODULE_DISCONNECTED = 3, /**< 模块连接中断，橙色双闪，静音。 */
   PX4LITE_FEEDBACK_NONE = 255 /**< 尚无事件，不能作为任一命令结果解读。 */
 } Px4Lite_FeedbackKind_t;
 
@@ -62,13 +62,13 @@ typedef struct {
   uint8_t rgb_green; /**< 最近成功入发送流程的绿通道，0～255。 */
   uint8_t rgb_blue; /**< 最近成功入发送流程的蓝通道，0～255。 */
   uint32_t feedback_received; /**< 上电累计四类事件登记次数，允许自然回绕；含队满丢弃，不是命令总数。 */
-  uint32_t feedback_started; /**< 已开始的四类软件旋律累计次数，不保证硬件在位。 */
-  uint32_t feedback_finished; /**< 旋律及尾静音结束次数，含硬件失败，不代表实物声光验收通过。 */
+  uint32_t feedback_started; /**< 已开始的四类提示累计次数，含模块静音灯效。 */
+  uint32_t feedback_finished; /**< 提示及收尾间隔结束次数，含硬件失败，不代表实物声光验收通过。 */
   uint32_t feedback_dropped; /**< 待播队列满时丢弃的提示数，不影响指令收发/执行。 */
   uint32_t feedback_buzzer_errors; /**< 提示期间蜂鸣器初始化/输出失败次数。 */
   Px4Lite_Result_t feedback_buzzer_result; /**< 最近提示蜂鸣器结果，独立于启动音result。 */
   uint8_t feedback_pending; /**< 最近发布时待播数，0～配置上限（默认8），不含当前提示。 */
-  uint8_t feedback_active; /**< 正在软件结果旋律时间窗为1，不代表已实际发声。 */
+  uint8_t feedback_active; /**< 提示执行中为1，含纯灯效，不代表已实际发声。 */
   uint8_t feedback_succeeded; /**< 仅kind为命令类型时表示1成功/0失败；模块事件恒0，须先检查kind。 */
   uint8_t feedback_kind; /**< 当前或最近事件Px4Lite_FeedbackKind_t，255表示无事件；仅软件播放诊断。 */
   uint32_t music_remaining_us; /**< 当前背景曲谱相位剩余时长，单位us；停机/提示抢占保持。 */
@@ -98,7 +98,7 @@ void Px4Lite_StartupToneRun(uint32_t now_us);
  */
 void Px4Lite_StartupToneNotifyRpiResult(uint8_t succeeded);
 /**
- * @brief 任务上下文登记一次已确认的模块连接边沿，只入共享FIFO，不访问硬件。
+ * @brief 任务上下文登记一次模块连接灯效，只入共享FIFO，不触发蜂鸣器。
  * @param[in] connected 仅1为稳定连接恢复/插入，其余值为连接中断/移除。
  * @details 调用者负责检测、防抖及启动基线；软件连接状态不证明物理拔插。
  *          独立模块开关关闭时无操作；与命令事件共用8项上限并保留入队顺序。

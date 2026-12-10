@@ -603,6 +603,9 @@ Px4Lite_Result_t Px4Lite_GnssRead(Px4Lite_SensorGnss_t *measurement)
   now_ms = Px4Lite_PlatformGetMs();
   service_result = Sensor_GNSS_Service(now_ms);
   result = Sensor_GNSS_CopySnapshot(&snapshot);
+  /* 即使本轮只有半帧或坏帧，也单独返回字节活动，不改变任何测量时间。 */
+  measurement->byte_seen = snapshot.byte_seen;
+  measurement->last_byte_ms = snapshot.last_byte_ms;
   if (result == GNSS_RESULT_NO_DATA) {
     return service_result == GNSS_RESULT_IO_ERROR ? PX4LITE_IO_ERROR : PX4LITE_IDLE;
   }
@@ -614,6 +617,9 @@ Px4Lite_Result_t Px4Lite_GnssRead(Px4Lite_SensorGnss_t *measurement)
 
   memset(measurement, 0, sizeof(*measurement));
   measurement->last_rx_ms = snapshot.last_rx_ms;
+  measurement->byte_seen = snapshot.byte_seen;
+  measurement->last_byte_ms = snapshot.last_byte_ms;
+  measurement->fast_stream = snapshot.fast_stream;
   measurement->position_update_ms = snapshot.position_update_ms;
   measurement->velocity_update_ms = snapshot.velocity_update_ms;
   measurement->time_update_ms = snapshot.time_update_ms;
@@ -1356,7 +1362,13 @@ Px4Lite_Result_t Px4Lite_LoRaSend(const uint8_t *data, uint16_t len)
   if ((data == 0) || (len == 0U)) { return PX4LITE_INVALID_PARAM; }
 
 #if PX4LITE_ENABLE_LOCAL_CAPTURE
-  if (Lora_E22_IsTransportIdle()) { token = Px4Lite_CaptureTxBegin(data, len, Px4Lite_PlatformGetMs()); }
+  if (Lora_E22_IsTransportIdle()) {
+    /* 仅本机E22消费三字节寻址头，抓包器继续按原MAVLink帧边界处理。 */
+    uint8_t prefix = (uint8_t)((len == 35U || len == 67U || len == 99U || len == 131U) &&
+        ((data[0] == 0U && (data[1] == 1U || data[1] == 2U)) ||
+         (data[0] == 255U && data[1] == 255U)) && data[3] == 0xFDU ? 3U : 0U);
+    token = Px4Lite_CaptureTxBegin(data + prefix, (uint16_t)(len - prefix), Px4Lite_PlatformGetMs());
+  }
 #endif
   result = Lora_E22_Send(data, len);
   mapped = result == LORA_RESULT_OK ? PX4LITE_OK : (result == LORA_RESULT_BUSY ? PX4LITE_BUSY : (result == LORA_RESULT_INVALID_PARAM ? PX4LITE_INVALID_PARAM : PX4LITE_IO_ERROR));
@@ -1753,8 +1765,21 @@ void Px4Lite_LoRaCopyConfig(Px4Lite_LoRaConfig_t *out)
   out->packet_bytes = value.packet_bytes;
   out->tx_power_dbm = value.tx_power_dbm;
   out->fixed_transmission = value.fixed_transmission;
+  out->fixed_verified = value.fixed_verified;
+  out->lbt_enabled = value.lbt_enabled;
+  out->test_profile = value.test_profile;
   Lora_E22_CopyTxFacts(&out->uart_done,&out->module_idle);
 }
+/** @brief 专项临时配置和恢复均由E22驱动在CommTask内串行执行。 */
+Px4Lite_Result_t Px4Lite_LoRaTestProfile(uint8_t fixed, uint8_t profile, uint32_t now_ms)
+{
+  int32_t result = Lora_E22_ConfigTestProfile(fixed, profile, now_ms);
+  return result == 0 ? PX4LITE_OK : (result == 1 ? PX4LITE_BUSY : PX4LITE_NOT_READY);
+}
+/** @brief 撤销等待AUX的帧，不中断正在进行的串口传输。 */
+void Px4Lite_LoRaCancelPendingTx(void) { Lora_E22_CancelPendingTx(); }
+/** @brief 观察发送器本地收尾，不将禁止发射误认为仍有在途帧。 */
+uint8_t Px4Lite_LoRaTxDrained(void) { return Lora_E22_TxDrained(); }
 /** @brief 仅 CommTask 调用，配置请求与正常传输在驱动内串行。 */
 Px4Lite_Result_t Px4Lite_LoRaApplyChannel(uint8_t channel,uint32_t now_ms)
 {

@@ -17,21 +17,22 @@ Debug 使用并列功能开关，不设置“总开关 + 子开关”的人工�
 Debug/Inc/debug_config.h
 ```
 
-当前独立开关：
+R120 GNSS 串口排查版默认配置
 
 ```c
 #define DEBUG_BOOT_LOG_ENABLE              1U
 #define DEBUG_BUSINESS_LOG_ENABLE          0U
 
-#define DEBUG_STACK_MONITOR_ENABLE         1U
-#define DEBUG_GNSS_MONITOR_ENABLE          1U
+#define DEBUG_STACK_MONITOR_ENABLE         0U
+#define DEBUG_GNSS_LINK_MONITOR_ENABLE     1U
+#define DEBUG_GNSS_MONITOR_ENABLE          0U
 #define DEBUG_GNSS_BSP_MONITOR_ENABLE      0U
 
-#define DEBUG_IMU_MONITOR_ENABLE           1U
-#define DEBUG_BARO_MONITOR_ENABLE          1U
-#define DEBUG_POWER_MONITOR_ENABLE         1U
-#define DEBUG_LORA_MONITOR_ENABLE          1U
-#define DEBUG_ALARM_MONITOR_ENABLE         1U
+#define DEBUG_IMU_MONITOR_ENABLE           0U
+#define DEBUG_BARO_MONITOR_ENABLE          0U
+#define DEBUG_POWER_MONITOR_ENABLE         0U
+#define DEBUG_LORA_MONITOR_ENABLE          0U
+#define DEBUG_ALARM_MONITOR_ENABLE         0U
 #define DEBUG_STORAGE_MONITOR_ENABLE       0U
 #define DEBUG_HEALTH_MONITOR_ENABLE        0U
 ```
@@ -40,6 +41,14 @@ Debug/Inc/debug_config.h
 开发人员不得手动修改。
 
 ## 3. 常用组合
+
+### GNSS 接收链路排查
+
+默认通过调试口 USART1 输出，USB-UART 设为 115200、8N1、无流控。每秒读取一次已有的诊断副本，输出 `GNSS-LINK` 和 `GNSS-IO` 两行。保留启动日志使控制台可用。轻量模式不输出原始帧或经纬度。显式指定旧编译参数 `DEBUG_GNSS_MONITOR_ENABLE` 时，默认沿用原有完整监控或关闭行为。两个监控都开时以完整模式为准。
+
+观察跳变前后连续几组数据。先检查 `av` 的驱动和传输副本是否可用。比较 `rx` 两侧累计字节的增量，`byte` 和 `frame` 分别给出是否见过字节或有效帧及其年龄（毫秒）。`0/0` 表示尚未见到。若 `uart`、`dma`、`drop`、`bad` 或 `rec` 上升，分别表示出现串口错误、DMA 错误、接收丢字节、校验失败或接收重建成功。若 `svc` 停止增长且 `age` 增大，先排查采集任务。单独一组计数无法判定接线故障。
+
+关闭本次诊断时在编译参数中指定 `DEBUG_GNSS_LINK_MONITOR_ENABLE=0`。使用以下单项组合时也关闭轻量模式，避免额外输出。
 
 ### 3.1 只观察所有任务资源
 

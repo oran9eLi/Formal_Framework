@@ -19,6 +19,7 @@ static uint8_t s_available[2] = {1U, 1U};
 static Px4Lite_Result_t s_last_result;
 static mavlink_message_t s_captured;
 static uint8_t s_lora_ids[8];
+static uint8_t s_radio_tx_idle = 1U; /**< 平台已合并功率准入和总线空闲。 */
 
 uint8_t Px4Lite_IdentityGetMavlinkSystemId(void) { return 42U; }
 void Px4Lite_IdentityFormatVendorProductId(char *out, uint8_t capacity)
@@ -27,7 +28,7 @@ Px4Lite_Result_t Px4Lite_RpiMavlinkInit(void) { return PX4LITE_OK; }
 Px4Lite_Result_t Px4Lite_RpiH1EchoInit(void) { return PX4LITE_OK; }
 Px4Lite_Result_t Px4Lite_RpiBaudSwitchInit(void) { return PX4LITE_OK; }
 void Px4Lite_LoraLabInit(uint32_t now_ms) { (void)now_ms; }
-uint8_t Px4Lite_LoRaIsTxIdle(void) { return 1U; }
+uint8_t Px4Lite_LoRaIsTxIdle(void) { return s_radio_tx_idle; }
 uint8_t Px4Lite_LoraLabPending(Px4Lite_LabData_t *data)
 { *data = PX4LITE_LAB_POWER; return s_pending; }
 void Px4Lite_LoraLabTxResult(Px4Lite_Result_t result, uint8_t complete, uint32_t now_ms)
@@ -118,12 +119,30 @@ static void TestPowerGroup(unsigned expected_frames, uint8_t expected_first_id)
   if (expected_frames == 2U) { assert(s_lora_ids[frames_before + 1U] == 1U); }
 }
 
+/** @brief 无线驱动拒绝发送时，任何到期广播和教学数据均不能绕过平台准入。 */
+static void TestBlockedBroadcasts(void)
+{
+  unsigned i;
+  s_radio_tx_idle = 0U;
+  s_pending = 1U;
+  for (i = 0U; i < 4U; ++i) {
+    s_next_heartbeat_ms = s_now + (i == 0U ? 0U : 1000U);
+    s_next_basic_id_ms = s_now + (i == 1U ? 0U : 1000U);
+    s_next_sys_status_ms = s_now + (i == 2U ? 0U : 1000U);
+    assert(Px4Lite_MavlinkTxRun(s_now) == PX4LITE_BUSY);
+    assert(!s_lora_frames && !s_result_calls && !s_lab_group_active);
+  }
+  s_pending = 0U;
+  s_radio_tx_idle = 1U;
+}
+
 int main(void)
 {
   mavlink_battery_status_t battery;
   mavlink_sys_status_t system;
   unsigned before, copies1;
   assert(Px4Lite_MavlinkTxInit(s_now) == PX4LITE_OK);
+  TestBlockedBroadcasts();
   s_send_target = MAV_TX_TARGET_RPI;
   before = s_rpi_frames;
   assert(MavTx_SendBatteryStatus(s_now) == (PX4LITE_ENABLE_BATTERY1 ? PX4LITE_OK : PX4LITE_NOT_READY));

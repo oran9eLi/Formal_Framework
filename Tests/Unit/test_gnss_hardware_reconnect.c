@@ -87,6 +87,68 @@ static void TestRepeatedFaultsAndWarmRequests(void)
   assert(Snapshot().rx_sequence!=0U && Snapshot().last_rx_ms==now+1910U);
 }
 
+/** @brief 同一接收空窗内只允许一次快速重建，跨毫秒回绕仍按上次尝试起算。 */
+static void TestBoundedUartRetry(uint32_t base)
+{
+  NewBoard();
+  UartFault();
+  assert(Run(base) == GNSS_RESULT_OK && Info().recoveries == 1U);
+  UartFault();
+  assert(Run(base + 99U) == GNSS_RESULT_IO_ERROR && !Info().initialized);
+  assert(Run(base + 100U) == GNSS_RESULT_OK && Info().recoveries == 2U);
+  assert(Info().uart_errors == 2U && !Snapshot().rx_sequence);
+
+  /* 第三次错误和软恢复请求不能绕过退避。空重建成功不补充快速重试次数。 */
+  UartFault();
+  Sensor_GNSS_RequestReinit();
+  assert(Run(base + 200U) == GNSS_RESULT_IO_ERROR);
+  assert(Run(base + 2099U) == GNSS_RESULT_IO_ERROR && Info().recoveries == 2U);
+  assert(Run(base + 2100U) == GNSS_RESULT_OK && Info().recoveries == 3U);
+  UartFault();
+  assert(Run(base + 2200U) == GNSS_RESULT_IO_ERROR);
+  assert(Run(base + 4100U) == GNSS_RESULT_OK && Info().recoveries == 4U);
+  assert(Info().uart_errors == 4U && !Snapshot().rx_sequence);
+}
+
+/** @brief 首帧到达前发生DMA故障或软件请求时，不能使用UART快速重试。 */
+static void TestNonUartBackoff(void)
+{
+  unsigned mode;
+  for (mode = 0U; mode < 2U; ++mode) {
+    NewBoard();
+    UartFault();
+    assert(Run(0U) == GNSS_RESULT_OK && Info().recoveries == 1U);
+    if (mode == 0U) {
+      dma_irq_error = 1U;
+      BSP_GNSS_DmaIrqHandler();
+      dma_irq_error = 0U;
+      assert(Info().dma_errors == 1U);
+    } else {
+      BSP_GNSS_RequestRecoverRx();
+    }
+    assert(Run(100U) == GNSS_RESULT_IO_ERROR && Info().recoveries == 1U);
+    assert(Run(1999U) == GNSS_RESULT_IO_ERROR && Info().recoveries == 1U);
+    assert(Run(2000U) == GNSS_RESULT_OK && Info().recoveries == 2U);
+  }
+}
+
+/** @brief 快速重建开放中断时再次报错，从失败尝试起完整退避2秒。 */
+static void TestFastReopenFailure(void)
+{
+  NewBoard();
+  UartFault();
+  assert(Run(0U) == GNSS_RESULT_OK);
+  UartFault();
+  inject_error_on_enable = 1U;
+  assert(Run(100U) == GNSS_RESULT_IO_ERROR);
+  assert(Info().uart_errors == 3U && Info().recoveries == 1U && !Info().initialized);
+  assert(!irq_enabled[BSP_GNSS_IRQn] && !irq_enabled[BSP_GNSS_RX_DMA_IRQn]);
+  assert(Run(2099U) == GNSS_RESULT_IO_ERROR && Info().recoveries == 1U);
+  assert(Run(2100U) == GNSS_RESULT_OK && Info().recoveries == 2U);
+  Wire(s_good_gga, sizeof(s_good_gga) - 1U);
+  assert(Run(2110U) == GNSS_RESULT_OK && Snapshot().last_rx_ms == 2110U);
+}
+
 /** @brief 无中断报告的接收使能故障也由owner健康轮询发现，不依赖TX碰巧失败。 */
 static void TestOwnerDetectsMissingReceiveEnable(void)
 {
@@ -142,6 +204,8 @@ static void TestFirstFrameDuringSilenceRecovery(void)
 /** @brief 联合真实恢复链检查，GNSS物理接线/信号质量仍需实板计数。 */
 int main(void)
 {
+  TestBoundedUartRetry(0U); TestBoundedUartRetry(UINT32_MAX - 49U);
+  TestFastReopenFailure(); TestNonUartBackoff();
   TestFirstFrameDuringSilenceRecovery();
   TestFaultDuringRebuildThenRecover();TestRepeatedFaultsAndWarmRequests();
   TestOwnerDetectsMissingReceiveEnable();TestSilenceThenReconnect();

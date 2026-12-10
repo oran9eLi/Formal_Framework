@@ -143,6 +143,10 @@ uint8_t Lora_E22_IsPresent(void);
  * `tx_frame_count` 和 `last_tx_ms`。调用方在返回 OK 后可以立即复用输入缓冲区。
  */
 Lora_Result_t Lora_E22_Send(const uint8_t *data, uint16_t len);
+/** @brief 仅 CommTask 可撤销尚在等待 AUX 的普通数据帧，已提交 DMA 的帧继续完成。 */
+void Lora_E22_CancelPendingTx(void);
+/** @brief 仅反映普通数据帧是否已清空，独立于配置、功率、AUX 和占空静默期。 */
+uint8_t Lora_E22_TxDrained(void);
 
 /**
  * @brief 查询上一帧是否已发送完成，当前是否可以立即提交下一帧。

@@ -38,7 +38,7 @@ Business_ServiceResult_t Business_DisplayPollKey(uint32_t now_ms)
 }
 
 /**
- * @brief 查询显示层是否有待处理的整页重绘(切页触发)。
+ * @brief 查询显示层是否有待处理的页面请求或未完成的绘制。
  */
 uint8_t Business_DisplayNeedsImmediateRefresh(void)
 {

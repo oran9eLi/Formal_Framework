@@ -74,7 +74,6 @@ static Bmi088_Snapshot_t s_snapshot;
 static uint32_t s_due_ms;
 static uint32_t s_sequence;
 static uint32_t s_last_sensor_time;
-static uint32_t s_last_poll_ms;
 static uint8_t s_have_sensor_time;
 static uint8_t s_snapshot_ready;
 static uint8_t s_config_index;
@@ -423,12 +422,10 @@ Bmi088_Result_t Sensor_BMI088_Service(uint32_t now_ms)
         s_work.initialized = 1U;
         s_init_failures = 0U;
         s_phase = BMI088_PHASE_RUNNING;
-        s_last_poll_ms = now_ms;
       }
       break;
     case BMI088_PHASE_RUNNING:
-      if ((uint32_t)(now_ms - s_last_poll_ms) < 10U) { return Bmi088_PublishResult(BMI088_RESULT_NO_DATA); }
-      s_last_poll_ms = now_ms;
+      /* 周期由采集任务统一控制。ReadSample 依据数据就绪和硬件时间去重。 */
       return Bmi088_ReadSample(now_ms);
     default:
       return Bmi088_PublishResult(BMI088_RESULT_NO_DATA);

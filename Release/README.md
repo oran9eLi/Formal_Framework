@@ -6,6 +6,12 @@
 
 | 要找什么 | 当前入口 |
 |---|---|
+| R120 IMU 通用测量及本机记录 | 本次固件与操作说明，Measurement 下支持手动、延时、周期及最多 10 条 RAM 记录，实板待验 |
+| R120 IMU 本机测量与教学解算 | 固件、操作说明和校验，含原 LoRa Lab。未改树莓派或启用曲线，实板待验 |
+| R120 LoRa Lab 专项实验 | 独立 Keil 候选、双接收端工具及校验值，包含前版 21 dBm 门限、插拔静音、屏幕和 GNSS 修改，实板待验 |
+| R120 LoRa 发射功率限制与模块插拔静音 | 本地 Keil 测试固件及校验值，继承屏幕和 GNSS 修改。超出 21 dBm 或无有效功率读回时禁止 LoRa 无线发送，保留接收和配置 |
+| R120 屏幕刷新与触摸优化 | 本地 Keil 测试固件及校验值，已包含 GNSS 串口快速重试与诊断，实屏待验 |
+| R120 GNSS 串口快速重试与诊断 | 本地 Keil 候选及校验值，含 USART1 轻量诊断，尚未烧录验收 |
 | 当前代码与develop集成 | [本次记录](../Development_Guide/Change_History/2026-11-18_当前版本提交与develop合入.md)；PR #3已合并develop，本轮Keil0/0、178/185；新增发布二进制/历史验证归档留本地 |
 | 当前源码Git提交与main集成记录 | [提交与合入日志](../Development_Guide/Change_History/2026-11-12_当前版本提交与main合入.md)，已公开推送GNSS并经[PR #2](https://github.com/oran9eLi/Formal_Framework/pull/2)合入远端main；授权续作生产输入复核不变，原37组host/Keil0/0证据及实板边界见日志 |
 | 当前树莓派控制/配置声光提示候选（继承E73传感器诊断） | [固件及说明](Archive/2026-11-12_rpi-command-feedback/MANIFEST.md)，27组相关回归、最终三配置Keil全量0/0；实际双鸣双闪待验，GNSS等原问题保持 |

@@ -14,6 +14,7 @@ typedef void *TaskHandle_t;
 static uint32_t s_now;
 static Px4Lite_Result_t s_results[3];
 static uint8_t s_order[3],s_reads,s_published[3],s_partial;
+static uint8_t s_baro_permit_expected = 1U;
 static Px4Lite_SensorGnss_t s_copy_gnss;
 static Px4Lite_SensorImu_t s_copy_imu;
 static Px4Lite_SensorBaro_t s_copy_baro;
@@ -38,7 +39,7 @@ Px4Lite_Result_t Px4Lite_ImuRead(Px4Lite_SensorImu_t *out)
 { Read(1U);out->header.sample_time_ms=s_now;if(!s_partial) { out->gyro_mdps[0]=12500; }return s_results[1]; }
 /** @brief 气压服务仍获得原周期许可，不由GNSS结果控制。 */
 Px4Lite_Result_t Px4Lite_BaroRead(Px4Lite_SensorBaro_t *out,uint8_t permit)
-{ Read(2U);assert(permit);out->header.sample_time_ms=s_now;if(!s_partial) { out->pressure_pa=101325U; }return s_results[2]; }
+{ Read(2U);assert(permit == s_baro_permit_expected);out->header.sample_time_ms=s_now;if(!s_partial) { out->pressure_pa=101325U; }return s_results[2]; }
 /** @brief 电源路径未产生新帧，不属于本次三模块输入。 */
 Px4Lite_Result_t Px4Lite_BatteryRead(Px4Lite_BatteryStatus_t *out) { (void)out;return PX4LITE_IDLE; }
 /** @brief 第二组电源保留原调用，其结果不影响三模块读取。 */
@@ -86,6 +87,20 @@ int main(void)
     if(mask&4U) { assert(memcmp(&baro,&s_copy_baro,sizeof(baro))==0); }
     else { assert(s_copy_baro.pressure_pa==0U && s_copy_baro.header.sample_time_ms==s_now); }
   }
+  /* 固定节拍补回 1 ms 调度偏差，9 ms 的真实下一轮仍读取 IMU。 */
+  s_baro_permit_expected = 0U;
+  s_now += 9U;
+  s_reads = 0U;
+  s_published[1] = 0U;
+  s_results[1] = PX4LITE_OK;
+  Px4Lite_SensorWorkRun(s_now);
+  assert(s_reads == 3U && s_published[1] == 1U && s_copy_imu.header.sample_time_ms == s_now);
+  s_now += 20U;
+  s_reads = 0U;
+  s_results[1] = PX4LITE_IDLE;
+  Px4Lite_SensorWorkRun(s_now);
+  assert(s_reads == 3U && s_published[1] == 1U);
+  assert(s_imu_read_timing.delayed_attempts > 0U && s_imu_read_timing.no_sample == 1U);
   puts("Sensor work: all8 failure combinations / independent reads / scratch clear / published copy lifetime PASS");
   return 0;
 }

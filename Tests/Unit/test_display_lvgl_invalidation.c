@@ -18,18 +18,32 @@ static lv_color_t sd_color;
 static unsigned sd_repaints;
 static Px4Lite_State_t sd_status;
 static Px4Lite_Result_t sd_result;
+static lv_obj_t gnss_label, gnss_dot;
+static const char *gnss_label_text;
+static lv_color_t gnss_color;
+static unsigned gnss_repaints, gnss_text_updates, status_reads[PX4LITE_MODULE_COUNT];
+static Px4Lite_State_t gnss_status;
+static uint16_t gnss_fault;
 
-/** @brief 注入本机 SD 快照；读取失败时不写出状态。 */
+/** @brief 注入本机 SD 和 GNSS 快照，统计各自检项读取次数，失败时不写出状态。 */
 Px4Lite_Result_t App_GetModuleStatus(Px4Lite_ModuleId_t id, Px4Lite_ModuleStatus_t *out)
 {
-  assert(id == PX4LITE_MODULE_STORAGE);
-  if (sd_result == PX4LITE_OK) { out->state = sd_status; }
+  assert((unsigned)id < PX4LITE_MODULE_COUNT);
+  ++status_reads[id];
+  if (id == PX4LITE_MODULE_GNSS) {
+    out->state = gnss_status;
+    out->fault_code = gnss_fault;
+    return PX4LITE_OK;
+  }
+  if (id != PX4LITE_MODULE_STORAGE) { return PX4LITE_NOT_READY; }
+  if (sd_result == PX4LITE_OK) { out->state = sd_status; out->fault_code = PX4LITE_FAULT_NONE; }
   return sd_result;
 }
 
 /** @brief 模拟 LVGL 返回已绑定的静态文字。 */
 char *lv_label_get_text(const lv_obj_t *obj)
 {
+  if (obj == &gnss_label) { return (char *)gnss_label_text; }
   assert(obj == &sd_label);
   return (char *)sd_label_text;
 }
@@ -37,6 +51,7 @@ char *lv_label_get_text(const lv_obj_t *obj)
 /** @brief 确认送给 LVGL 的是持久文本缓冲，非函数栈上的格式化暂存。 */
 void lv_label_set_text_static(lv_obj_t *obj, const char *text)
 {
+  if (obj == &gnss_label) { gnss_label_text = text; ++gnss_text_updates; return; }
   if (obj == &sd_label) { sd_label_text = text; return; }
   assert(obj == &labels[0]);
   assert(text == s_value_slots[DISPLAY_HMI_VAR_GNSS_SPEED].text);
@@ -70,6 +85,8 @@ void lv_obj_set_style_bg_color(lv_obj_t *obj, lv_color_t color, lv_style_selecto
 {
   unsigned i;
   assert(selector == 0);
+  if (obj == &gnss_dot) { gnss_color = color; ++gnss_repaints; return; }
+  if (obj == &other) { return; }
   if (obj == &sd_dot) { sd_color = color; ++sd_repaints; return; }
   for (i = 0; i < UI_NAV_COUNT; i++) {
     if (obj == &buttons[i]) { colors[i] = color; color_updates++; return; }
@@ -138,16 +155,16 @@ static void TestSdIndicator(void)
   unsigned i;
   uint32_t color;
   for (i = PX4LITE_STATE_UNINITIALIZED; i <= PX4LITE_STATE_DISABLED; ++i) {
-    const char *label = UiSelfCheckIndicator(PX4LITE_MODULE_STORAGE, PX4LITE_OK, (Px4Lite_State_t)i, &color);
+    const char *label = UiSelfCheckIndicator(PX4LITE_MODULE_STORAGE, PX4LITE_OK, (Px4Lite_State_t)i, 0U, &color);
     if (i == PX4LITE_STATE_ONLINE) {
       assert(!strcmp(label, "READY") && color == 0x59CC8A);
     } else {
       assert(!strcmp(label, "NOT READY") && color == UI_COLOR_ERROR);
     }
   }
-  assert(!strcmp(UiSelfCheckIndicator(PX4LITE_MODULE_STORAGE, PX4LITE_BUSY, PX4LITE_STATE_ONLINE, &color), "NOT READY"));
+  assert(!strcmp(UiSelfCheckIndicator(PX4LITE_MODULE_STORAGE, PX4LITE_BUSY, PX4LITE_STATE_ONLINE, 0U, &color), "NOT READY"));
   assert(color == UI_COLOR_ERROR);
-  assert(!strcmp(UiSelfCheckIndicator(PX4LITE_MODULE_GNSS, PX4LITE_OK, PX4LITE_STATE_DEGRADED, &color), "DEGRADED"));
+  assert(!strcmp(UiSelfCheckIndicator(PX4LITE_MODULE_GNSS, PX4LITE_OK, PX4LITE_STATE_DEGRADED, PX4LITE_FAULT_SENSOR_NO_FIX, &color), "DEGRADED"));
   assert(color == UI_COLOR_WARN);
 }
 
@@ -179,13 +196,63 @@ static void TestSdIndicatorBinding(void)
   assert(sd_repaints == 5 && !strcmp(sd_label_text, "READY") && sd_color.full == lv_color_hex(0x59CC8A).full);
 }
 
+/** @brief 跨毫秒回绕验证 GNSS 50 ms、其他行 250 ms，状态稳定时不重复绘制。 */
+static void TestGnssIndicatorTiming(void)
+{
+  unsigned i;
+  uint32_t color;
+  const uint32_t start = UINT32_MAX - 24U;
+  assert(!strcmp(UiSelfCheckIndicator(PX4LITE_MODULE_IMU, PX4LITE_OK, PX4LITE_STATE_OFFLINE,
+                                       PX4LITE_FAULT_SENSOR_INVALID, &color), "OFFLINE"));
+  assert(color == UI_COLOR_ERROR);
+  assert(!strcmp(UiSelfCheckIndicator(PX4LITE_MODULE_GNSS, PX4LITE_BUSY, PX4LITE_STATE_OFFLINE,
+                                       PX4LITE_FAULT_SENSOR_INVALID, &color), "N/A"));
+  assert(color == UI_COLOR_MUTED);
+  memset(status_reads, 0, sizeof(status_reads));
+  for (i = 0U; i < UI_STATUS_COUNT; ++i) {
+    if (s_modules[i].id == PX4LITE_MODULE_GNSS) {
+      s_state_labels[i] = &gnss_label;
+      s_dots[i] = &gnss_dot;
+    } else if (s_modules[i].id != PX4LITE_MODULE_STORAGE) { s_dots[i] = &other; }
+    s_state_text[i] = NULL;
+  }
+  gnss_status = PX4LITE_STATE_DEGRADED;
+  gnss_fault = PX4LITE_FAULT_SENSOR_NO_FIX;
+  s_next_gnss_status_ms = s_next_status_ms = start;
+  UiRefreshSelfCheck(start);
+  assert(!strcmp(gnss_label_text, "DEGRADED") && gnss_color.full == lv_color_hex(UI_COLOR_WARN).full);
+  gnss_status = PX4LITE_STATE_OFFLINE;
+  gnss_fault = PX4LITE_FAULT_SENSOR_INVALID;
+  UiRefreshSelfCheck(start + 49U);
+  assert(status_reads[PX4LITE_MODULE_GNSS] == 1U && gnss_repaints == 1U);
+  UiRefreshSelfCheck(start + 50U);
+  assert(!strcmp(gnss_label_text, "RX ERROR") && gnss_color.full == lv_color_hex(UI_COLOR_WARN).full);
+  gnss_fault = PX4LITE_FAULT_SENSOR_OFFLINE;
+  UiRefreshSelfCheck(start + 100U);
+  assert(!strcmp(gnss_label_text, "OFFLINE") && gnss_color.full == lv_color_hex(UI_COLOR_ERROR).full);
+  gnss_status = PX4LITE_STATE_ONLINE;
+  gnss_fault = PX4LITE_FAULT_NONE;
+  for (i = 150U; i < 1000U; i += 50U) { UiRefreshSelfCheck(start + i); }
+  assert(!strcmp(gnss_label_text, "ONLINE") && gnss_color.full == lv_color_hex(0x59CC8A).full);
+  UiRefreshSelfCheck(start + 999U);
+  for (i = 0U; i < UI_STATUS_COUNT; ++i) {
+    assert(status_reads[s_modules[i].id] == (s_modules[i].id == PX4LITE_MODULE_GNSS ? 20U : 4U));
+  }
+  UiRefreshSelfCheck(start + 1000U);
+  for (i = 0U; i < UI_STATUS_COUNT; ++i) {
+    assert(status_reads[s_modules[i].id] == (s_modules[i].id == PX4LITE_MODULE_GNSS ? 21U : 5U));
+  }
+  assert(gnss_repaints == 4U && gnss_text_updates == 4U);
+}
+
 /** @brief 主机入口，不访问板级总线或创建任务。 */
 int main(void)
 {
   TestSdIndicator();
   TestSdIndicatorBinding();
+  TestGnssIndicatorTiming();
   TestValueText();
   TestNavigation();
-  puts("Display refresh PASS: rounded values / invalidation and recovery / persistent navigation / label reuse");
+  puts("Display refresh PASS: GNSS 50ms / other indicators 250ms / RX error / rollover / label reuse / navigation");
   return 0;
 }

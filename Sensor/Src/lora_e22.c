@@ -92,7 +92,8 @@ static uint8_t s_rx_sequence_last[LORA_E22_MAVLINK_SYSID_MAX];
    TX DMA, then counts local TX done when the UART DMA transfer completes.
    Peer link online is still proven by RX. */
 #define LORA_E22_BITS_PER_BYTE          10U
-#define LORA_E22_VERIFIED_AIR_BPS       9600U /**< Config_Profile 通过才准入的课堂空速，bit/s。 */
+#define LORA_E22_BASE_AIR_BPS           9600U /**< 普通课堂配置空速，bit/s。 */
+#define LORA_E22_LBT_WAIT_MS            2200U /**< 发送前监听最长 2 s，另留 200 ms 调度裕量。 */
 #define LORA_E22_TIMEOUT_MIN_MS         20U
 #define LORA_E22_AIR_TIMEOUT_MARGIN_MS  200U
 #define LORA_E22_UART_TIMEOUT_MARGIN_MS 100U
@@ -176,9 +177,24 @@ static uint32_t Lora_E22_CalcTimeoutMs(uint16_t length_bytes, uint32_t bitrate_b
   return (timeout_ms < LORA_E22_TIMEOUT_MIN_MS) ? LORA_E22_TIMEOUT_MIN_MS : timeout_ms;
 }
 
+/** @brief 仅按已读回的两档空速计算传输时间，配置排空期沿用上一帧的读回事实。 */
+static uint32_t Lora_E22_AirBps(const Lora_ConfigSnapshot_t *config)
+{
+  return (config->channel_known && config->air_bps==4800U) ? 4800U : LORA_E22_BASE_AIR_BPS;
+}
+
+/** @brief AUX 的空口等待包含 LBT 侦听时间，本地 UART 的 DMA 超时仍按串口波特率计算。 */
+static uint32_t Lora_E22_AirTimeoutMs(uint16_t bytes)
+{
+  Lora_ConfigSnapshot_t config;
+  Lora_E22_CopyConfig(&config);
+  return Lora_E22_CalcTimeoutMs(bytes, Lora_E22_AirBps(&config), LORA_E22_AIR_TIMEOUT_MARGIN_MS) +
+         ((config.channel_known && config.lbt_enabled) ? LORA_E22_LBT_WAIT_MS : 0U);
+}
+
 static uint32_t Lora_E22_GetAuxWaitTimeoutMs(void)
 {
-  return Lora_E22_CalcTimeoutMs(LORA_E22_TX_BUF_SIZE, LORA_E22_VERIFIED_AIR_BPS, LORA_E22_AIR_TIMEOUT_MARGIN_MS);
+  return Lora_E22_AirTimeoutMs(LORA_E22_TX_BUF_SIZE);
 }
 
 static uint32_t Lora_E22_GetUartDmaTimeoutMs(uint16_t length_bytes)
@@ -188,7 +204,7 @@ static uint32_t Lora_E22_GetUartDmaTimeoutMs(uint16_t length_bytes)
 
 static uint32_t Lora_E22_GetAirDoneTimeoutMs(uint16_t length_bytes)
 {
-  return Lora_E22_CalcTimeoutMs(length_bytes, LORA_E22_VERIFIED_AIR_BPS, LORA_E22_AIR_TIMEOUT_MARGIN_MS);
+  return Lora_E22_AirTimeoutMs(length_bytes);
 }
 
 static uint8_t Lora_E22_UpdateSequenceStats(uint8_t system_id, uint8_t sequence, uint32_t now_ms)
@@ -692,6 +708,34 @@ uint8_t Lora_E22_IsPresent(void)
   return (Lora_E22_LocalUnavailable(now_ms) == 0U) ? 1U : 0U;
 }
 
+/** @brief 仅在尚未交给 UART 时撤销数据帧；不打断配置命令或已启动的 DMA。 */
+void Lora_E22_CancelPendingTx(void)
+{
+  if(s_tx_state==LORA_TX_WAIT_AUX) {
+    s_tx_state=LORA_TX_IDLE;
+    s_tx_pending_len=0U;
+    Lora_E22_ReportTx(4U);
+  }
+}
+
+/** @brief 数据帧是否全部出队，与占空静默期和无线发送资格无关。 */
+uint8_t Lora_E22_TxDrained(void) { return (uint8_t)(s_tx_state==LORA_TX_IDLE); }
+
+/** @brief 定点试验帧必须带课堂地址、当前信道和 MAVLink 2 起始字节，普通模式禁止误投。 */
+static uint8_t Lora_E22_FrameAllowed(const uint8_t *data,uint16_t len)
+{
+  Lora_ConfigSnapshot_t config;
+  uint8_t test_frame;
+  Lora_E22_CopyConfig(&config);
+  test_frame=(uint8_t)((len==35U || len==67U || len==99U || len==131U) &&
+             ((data[0]==0U && (data[1]==1U || data[1]==2U)) ||
+              (data[0]==0xFFU && data[1]==0xFFU)) && data[3]==0xFDU);
+  if(config.fixed_transmission) {
+    return (uint8_t)(config.fixed_verified && test_frame && data[2]==config.channel);
+  }
+  return (uint8_t)!test_frame;
+}
+
 /* Advance the transmit state machine. Called every comm cycle from
    Lora_E22_Service() and once from Lora_E22_Send(). Never blocks. */
 static void Lora_E22_TxStep(uint32_t now_ms)
@@ -700,6 +744,11 @@ static void Lora_E22_TxStep(uint32_t now_ms)
 
   switch (s_tx_state) {
     case LORA_TX_WAIT_AUX:
+      /* 排队后功率读回可能已失效。尚未交给DMA的帧立即撤销，不留到重新配置后补发。 */
+      if (!Lora_E22_ConfigReady() || !Lora_E22_FrameAllowed(s_tx_pending,s_tx_pending_len)) {
+        Lora_E22_CancelPendingTx();
+        break;
+      }
       if (BSP_LoRa_IsBusy() == 0U) {
         int32_t r;
         s_tx_tc_baseline=BSP_LoRa_GetTxCompleteCount(); s_uart_done_seen=0U;
@@ -729,7 +778,10 @@ static void Lora_E22_TxStep(uint32_t now_ms)
       }
       if(s_uart_done_seen && BSP_LoRa_IsReady() && (uint32_t)(now_ms-s_uart_done_ms)>=20U) {
         uint32_t air_ms;
-        uint32_t bps=LORA_E22_VERIFIED_AIR_BPS;
+        Lora_ConfigSnapshot_t config;
+        uint32_t bps;
+        Lora_E22_CopyConfig(&config);
+        bps=Lora_E22_AirBps(&config);
         s_tx_frame_count++; s_module_idle_count++; s_last_tx_ms=now_ms; s_tx_state=LORA_TX_IDLE;
         Lora_E22_ReportTx(3U);
         if(bps) {
@@ -767,6 +819,7 @@ Lora_Result_t Lora_E22_Send(const uint8_t *data, uint16_t len)
 {
   if (data == 0 || len == 0U || len > LORA_E22_TX_BUF_SIZE) { return LORA_RESULT_INVALID_PARAM; }
   if (s_initialized == 0U || !Lora_E22_ConfigReady() || Lora_E22_ConfigBusy()) { return LORA_RESULT_BUSY; }
+  if (!Lora_E22_FrameAllowed(data,len)) { return LORA_RESULT_INVALID_PARAM; }
   if ((s_aux_present == 0U) || (s_local_failed != 0U)) { return LORA_RESULT_IO_ERROR; }
 
   /* One frame in flight at a time. While a frame is staged or sending,

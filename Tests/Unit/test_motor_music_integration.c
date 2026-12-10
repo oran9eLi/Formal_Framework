@@ -185,7 +185,7 @@ static void TestFreshnessAndManualLock(void)
   assert(App_SetMotorLocked(1U)==PX4LITE_OK);TestMinimum();status=MusicSensor();
   assert(!status.music_gate && !status.music_running && !s_music_frequency);
 }
-/** @brief 有限插拔/命令提示抢占背景曲，曲谱位置冻结，提示完再续播；停机不吞掉提示。 */
+/** @brief 模块灯效不抢占背景曲，命令旋律仍优先，停机不吞掉命令提示。 */
 static void TestFeedbackPriority(void)
 {
   Px4Lite_StartupToneStatus_t before,status;unsigned guard=0U;
@@ -193,13 +193,17 @@ static void TestFeedbackPriority(void)
   TestAdvance(PX4LITE_CONTROL_PERIOD_MS);(void)MusicSensor();before=MusicAdvance(180U);
 #if PX4LITE_ENABLE_MODULE_CONNECTION_FEEDBACK
   Px4Lite_StartupToneNotifyModuleConnection(1U);status=MusicSensor();
-  assert(status.feedback_active && status.feedback_kind==PX4LITE_FEEDBACK_MODULE_CONNECTED && s_music_frequency==1047U);
-  assert(!status.music_running && status.music_phase_index==before.music_phase_index);
-  while(status.feedback_active || status.feedback_pending) { assert(++guard<100U);status=MusicAdvance(20U); }
-  if(!status.music_running) { status=MusicAdvance(20U); }
+  assert(status.feedback_active && status.feedback_kind==PX4LITE_FEEDBACK_MODULE_CONNECTED);
+  assert(status.music_running==before.music_running && s_music_frequency==before.frequency_hz);
+  while(status.feedback_active || status.feedback_pending) {
+    assert(++guard<100U);status=MusicAdvance(20U);
 #if PX4LITE_ENABLE_MOTOR_MUSIC
-  assert(status.music_gate && status.music_running && status.music_phase_index==before.music_phase_index);
+    assert(status.music_gate && status.music_running);
+    assert(s_music_frequency==s_motor_music_score[status.music_phase_index].frequency_hz);
+#else
+    assert(!s_music_frequency && !status.music_running);
 #endif
+  }
 #endif
 #if PX4LITE_ENABLE_RPI_COMMAND_FEEDBACK
   Px4Lite_StartupToneNotifyRpiResult(0U);status=MusicSensor();

@@ -21,10 +21,13 @@ TickType_t xTaskGetTickCount(void);
 void vTaskDelayUntil(TickType_t *last,TickType_t ticks);
 BaseType_t xTaskCreate(void (*fn)(void *),const char *name,uint16_t words,void *arg,UBaseType_t priority,TaskHandle_t *out);
 #include "debug_config.h"
+/* 该夹具只提供三传感器副本。独立链路报告由 test_gnss_link_debug 覆盖。 */
+#undef DEBUG_GNSS_LINK_MONITOR_ENABLE
+#define DEBUG_GNSS_LINK_MONITOR_ENABLE 0U
 #if defined(TEST_THREE_SENSOR_DIAG_DISABLED) && TEST_THREE_SENSOR_DIAG_DISABLED && DEBUG_PERIODIC_SERVICE_ENABLE
 #error Production default must leave the UART1 periodic service disabled
 #endif
-/* 显式诊断用例隔离GNSS和电源；关闭用例使用固件原始默认配置。 */
+/* 显式诊断用例隔离GNSS和电源。 */
 #if !defined(TEST_THREE_SENSOR_DIAG_DISABLED) || !TEST_THREE_SENSOR_DIAG_DISABLED
 #undef DEBUG_GNSS_MONITOR_ENABLE
 #define DEBUG_GNSS_MONITOR_ENABLE 0U

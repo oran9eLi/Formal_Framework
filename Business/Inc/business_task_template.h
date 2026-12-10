@@ -107,7 +107,7 @@ Business_ServiceResult_t Business_DisplayPollTouch(uint32_t now_ms);
 Business_ServiceResult_t Business_DisplayPollKey(uint32_t now_ms);
 
 /**
- * @brief 查询显示层是否有待处理的整页重绘(切页触发)。
+ * @brief 查询显示层是否还有切页、布局、文字或像素需要继续处理。
  *
  * @return 非 0 表示需要在常规刷新周期之外立即触发一次刷新。
  */

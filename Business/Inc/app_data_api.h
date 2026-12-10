@@ -72,6 +72,13 @@ void App_ReportDisplayRuntime(const App_DisplayRuntime_t *sample);
 uint32_t App_RuntimeGetUs(void);
 #include "px4lite_lora_lab.h"
 #include "px4lite_attitude.h"
+#include "px4lite_imu_lab.h"
+/** @brief 提交本机教学操作，OK 仅表示已排队。 */
+Px4Lite_Result_t App_RequestImuLab(const Px4Lite_ImuLabRequest_t *request);
+/** @brief 复制一个 IMU 测量数据组；锁存帧与实时统计状态分别标识。 */
+Px4Lite_Result_t App_CopyImuLab(uint8_t group, Px4Lite_ImuLabView_t *out, uint32_t now_ms);
+/** @brief 获取 IMU 本机记录，index 从 0 开始，不读取 SD 卡。 */
+Px4Lite_Result_t App_CopyImuRecord(uint8_t index, Px4Lite_ImuLabFrame_t *out);
 #include "px4lite_control.h"
 typedef Px4Lite_AttitudeStatus_t App_AttitudeStatus_t; /**< 姿态操作只读快照。 */
 /** @brief 主动校准/相对归零/恢复请求；远端只读时拒绝，本机请求结果异步查询。 */
