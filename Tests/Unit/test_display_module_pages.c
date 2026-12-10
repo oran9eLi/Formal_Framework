@@ -1457,6 +1457,8 @@ static void TestEscCalibrationPage(void)
   assert(high->obj->state & LV_STATE_DISABLED);
   assert(!(s_esc_cal_track->state & LV_STATE_DISABLED));
   assert(s_motor_pwm_bars[0]->flags & LV_OBJ_FLAG_HIDDEN);
+  assert(s_esc_cal_track->coords.x2-s_esc_cal_track->coords.x1+1 == 650);
+  assert(s_esc_cal_preview_label->coords.x1 > s_esc_cal_track->coords.x2);
   UiEscCalAction(PX4LITE_ESC_HIGH);
   assert(!s_esc_calls);
   s_content_pending = 0U;
@@ -1485,6 +1487,8 @@ static void TestEscCalibrationPage(void)
   assert(!(RadioButton(UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW)->obj->state & LV_STATE_DISABLED));
   UiEscCalTouch(LV_EVENT_PRESSED, 100U);
   UiEscCalTouch(LV_EVENT_PRESSING, 0U);
+  assert(s_esc_dirty.x1 == s_esc_cal_track->coords.x1 && s_esc_dirty.x2 == s_esc_cal_track->coords.x2);
+  assert(s_esc_dirty.y2-s_esc_dirty.y1+1 == 15);
   assert(s_esc_calls == 1U);
   UiEscCalTouch(LV_EVENT_PRESS_LOST, 0U);
   assert(s_esc_calls == 1U && s_esc_cal_percent == 100U);

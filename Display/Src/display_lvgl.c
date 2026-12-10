@@ -3374,11 +3374,11 @@ static void Display_LvglLayoutEscCalibration(void)
   for (i = 0U; i < 4U; i++) {
     s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(111 + i*32), 750, &lv_font_montserrat_16, UI_COLOR_TEXT);
   }
-  s_esc_cal_preview_label = UiLabel("", 619, 247, 151, &lv_font_montserrat_16, UI_COLOR_TEXT);
+  s_esc_cal_preview_label = UiLabel("", 686, 247, 100, &lv_font_montserrat_16, UI_COLOR_TEXT);
   s_esc_cal_preview_pending = 1U;
   s_esc_cal_preview_due_ms = s_last_tick_ms;
   lv_obj_set_pos(s_esc_cal_track, 26, 237);
-  lv_obj_set_size(s_esc_cal_track, 548, 42);
+  lv_obj_set_size(s_esc_cal_track, 650, 42);
   lv_obj_clear_flag(s_esc_cal_track, LV_OBJ_FLAG_HIDDEN);
   (void)UiButton("Send High", 24, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH, 0x214C36);
   (void)UiButton("Set Low", 176, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW, 0x214C36);
