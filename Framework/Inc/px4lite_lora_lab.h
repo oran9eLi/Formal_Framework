@@ -8,6 +8,7 @@
 #include "px4lite_types.h"
 #include "px4lite_platform.h"
 #include "px4lite_comm_config.h"
+#include "lora_t12s_profile.h"
 /** @brief 互斥的数据组，空口仅发送学生选择的一组。 */
 typedef enum { PX4LITE_LAB_GNSS=0, PX4LITE_LAB_ATTITUDE, PX4LITE_LAB_POWER, PX4LITE_LAB_ENVIRONMENT } Px4Lite_LabData_t;
 /** @brief 用户主动操作；EDIT 会停止连续发送，RESTORE 分别返回地址与信道结果。 */
@@ -23,6 +24,34 @@ typedef enum {
 typedef enum {
   PX4LITE_LAB_BASELINE = 0, PX4LITE_LAB_LBT, PX4LITE_LAB_AIR_4800, PX4LITE_LAB_PACKET_64
 } Px4Lite_LabProfile_t;
+#if LORA_RADIO_T12S
+#define PX4LITE_LAB_PROFILE_COUNT 1U
+#define PX4LITE_LAB_CHANNELS LORA_T12S_CLASSROOM_CHANNELS
+#define PX4LITE_LAB_DEFAULT_CHANNEL LORA_T12S_DEFAULT_CHANNEL
+#else
+#define PX4LITE_LAB_PROFILE_COUNT 4U
+#define PX4LITE_LAB_CHANNELS 23U, 26U, 29U, 32U
+#define PX4LITE_LAB_DEFAULT_CHANNEL 23U
+#endif
+
+static inline uint8_t Px4Lite_LoraLabChannelValid(uint8_t channel)
+{
+#if LORA_RADIO_T12S
+  return Lora_T12sClassroomChannel(channel);
+#else
+  return (uint8_t)(channel == 23U || channel == 26U || channel == 29U || channel == 32U);
+#endif
+}
+
+/** 完整 MAVLink 帧长度；T12S 普通模式一帧只占一个无线包。 */
+static inline uint8_t Px4Lite_LoraLabLengthValid(uint16_t length)
+{
+  return (uint8_t)(length == 32U || length == 64U || length == 96U
+#if !LORA_RADIO_T12S
+                   || length == 128U
+#endif
+                   );
+}
 /** @brief 会话结果，QUEUED 只证明进入驱动发送流程。 */
 typedef enum { PX4LITE_LAB_STOPPED=0, PX4LITE_LAB_RUNNING, PX4LITE_LAB_QUEUED,
   PX4LITE_LAB_NO_DATA, PX4LITE_LAB_RATE_LIMIT, PX4LITE_LAB_UNAVAILABLE, PX4LITE_LAB_CONFIG_BUSY,
@@ -33,7 +62,7 @@ typedef struct {
   Px4Lite_LabData_t data; /**< 0..3 数据组。 */
   uint32_t interval_ms; /**< 1000/2000/5000/10000 ms。 */
   uint8_t node_id; /**< 1..250；RESTORE 使用 UID 默认。 */
-  uint8_t channel; /**< 23/26/29/32。 */
+  uint8_t channel; /**< 当前型号的课堂信道。 */
   uint16_t target; /**< 专项接收端地址，1、2或0xFFFF。 */
   uint16_t length; /**< 专项完整MAVLink帧长度，字节，不含三字节模块前缀。 */
   uint16_t count; /**< 专项帧数，10、50、100或0连续。 */

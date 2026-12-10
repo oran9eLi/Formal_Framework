@@ -1,15 +1,15 @@
 /**
  * @file lora_e22_config.h
- * @brief Driver 层 E22 寄存器事务接口；由 CommTask 独占调用。
+ * @brief Driver 层数传模块参数事务接口；保留历史 API，由 CommTask 独占调用。
  * @details 不包含 Framework/HAL；正常发送与配置互斥，参数来自真实读回。
  */
 #ifndef LORA_E22_CONFIG_H
 #define LORA_E22_CONFIG_H
 #include <stdint.h>
-/** @brief 配置事务结果；PROFILE 表示需通过厂商工具修正课堂基础参数。 */
+/** @brief 配置事务结果；PROFILE 表示真实读回与当前预设不同。 */
 typedef enum { LORA_CFG_UNKNOWN=0, LORA_CFG_BUSY, LORA_CFG_READY, LORA_CFG_PROFILE,
   LORA_CFG_TIMEOUT, LORA_CFG_IO, LORA_CFG_VERIFY } Lora_ConfigResult_t;
-/** @brief E22 配置与事务快照；所有实际参数共用 channel_known 有效标志。 */
+/** @brief 无线模块配置与事务快照；所有实际参数共用 channel_known 有效标志。 */
 typedef struct {
   uint32_t generation; /**< 完成序号，按事务完成递增。 */
   uint32_t request_id; /**< 当前事务号；启动读和显式写各自递增。 */
@@ -22,15 +22,15 @@ typedef struct {
   uint8_t busy; /**< 1 表示正在配置。 */
   uint8_t ready; /**< 基础参数和正常模式有效，发射另须通过 Lora_E22_ConfigReady 的功率检查。 */
   uint8_t channel_known; /**< 1 表示信道及其余实际参数来自同一次有效读回。 */
-  uint8_t channel; /**< 模块实际信道，范围 0..83；未知时不展示数值。 */
+  uint8_t channel; /**< 模块实际信道号；未知时不展示数值。 */
   uint32_t center_khz; /**< 信道中心频率，kHz。 */
   uint32_t uart_baud; /**< 模块正常模式串口速率，bit/s。 */
-  uint16_t air_bps; /**< 空中速率，bit/s。 */
+  uint32_t air_bps; /**< 空中速率，bit/s；T12S 连传自适应时无固定值，记 0。 */
   uint16_t radio_address; /**< 模块地址，区别于 MAVLink Node ID。 */
-  uint8_t net_id; /**< 无线网络 ID，0..255。 */
+  uint8_t net_id; /**< E22 网络 ID；T12S 无此寄存器。 */
   uint8_t uart_format; /**< 0 为 8N1，1 为 8O1，2 为 8E1。 */
-  uint8_t packet_bytes; /**< 串口分包长度，字节。 */
-  uint8_t tx_power_dbm; /**< E22-400T30D 发射功率档位，dBm。 */
+  uint8_t packet_bytes; /**< E22 可设置的分包长度，字节；T12S 无此寄存器，记 0。 */
+  uint8_t tx_power_dbm; /**< 实际读回的发射功率档位，dBm。 */
   uint8_t fixed_transmission; /**< 1 为定点传输，0 为透明传输。 */
   Lora_ConfigResult_t result; /**< 最近事务结果。 */
   uint8_t fixed_verified; /**< 当前定点预设已独立读回，并已确认退回工作模式。 */
@@ -41,7 +41,7 @@ typedef struct {
 void Lora_E22_ConfigInit(uint32_t now_ms);
 /** @brief 硬件会话失效时撤销事实，结束旧事务，不保留无界 Busy。 */
 void Lora_E22_ConfigInvalidate(void);
-/** @brief 请求只写 CH 寄存器；0 接受，1 忙，-1 参数或基础配置不满足。 */
+/** @brief 显式应用信道：T12S 同时应用课堂串口、空速、功率和寻址预设。 */
 int32_t Lora_E22_ConfigRequest(uint8_t channel,uint32_t now_ms);
 /** @brief 申请临时定点预设或恢复透明基准，不写入密钥或非易失存储。
  * @param fixed 1 进入定点试验，0 恢复透明基准。

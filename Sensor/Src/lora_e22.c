@@ -6,6 +6,7 @@
 
 #include "lora_e22.h"
 #include "lora_e22_config.h"
+#include "lora_t12s_profile.h"
 #include "bsp_critical.h"
 #include "bsp_lora.h"
 #include "bsp_time.h"
@@ -121,7 +122,7 @@ typedef enum {
 static Lora_TxState_t s_tx_state;
 /* Owner: comm task only. Staged TX frame; must not be re-encoded until the
    in-flight frame returns to LORA_TX_IDLE (see Lora_E22_Send / Lora_E22_TxStep). */
-static uint8_t s_tx_pending[LORA_E22_TX_BUF_SIZE];
+static uint8_t s_tx_pending[LORA_RADIO_TX_CAPACITY];
 static uint16_t s_tx_pending_len;
 static uint32_t s_tx_state_ms;
 /* 上一帧发完后强制静默到该时刻，保证发射占空 <= LORA_E22_TX_DUTY_LIMIT_PCT。 */
@@ -177,10 +178,14 @@ static uint32_t Lora_E22_CalcTimeoutMs(uint16_t length_bytes, uint32_t bitrate_b
   return (timeout_ms < LORA_E22_TIMEOUT_MIN_MS) ? LORA_E22_TIMEOUT_MIN_MS : timeout_ms;
 }
 
-/** @brief 仅按已读回的两档空速计算传输时间，配置排空期沿用上一帧的读回事实。 */
+/** @brief 按有效读回计算空口时间；无读回时使用当前模块的基准档。 */
 static uint32_t Lora_E22_AirBps(const Lora_ConfigSnapshot_t *config)
 {
+#if LORA_RADIO_T12S
+  return (config->channel_known && config->air_bps) ? config->air_bps : LORA_T12S_AIR_BPS;
+#else
   return (config->channel_known && config->air_bps==4800U) ? 4800U : LORA_E22_BASE_AIR_BPS;
+#endif
 }
 
 /** @brief AUX 的空口等待包含 LBT 侦听时间，本地 UART 的 DMA 超时仍按串口波特率计算。 */
@@ -426,10 +431,7 @@ Lora_Result_t Lora_E22_Init(void)
     if ((uint32_t)(now_ms - s_init_wait_start_ms) > LORA_E22_INIT_AUX_TIMEOUT_MS) {
       s_init_wait_start_ms = now_ms;
       s_local_failed       = 1U;
-      /* E22 可能在冷启动自检窗口错过了 M0/M1 的下降沿而滞留休眠态。
-         重试路径每次都写低电平，同电平重写不产生沿，模块永远唤不醒。
-         这里先驱动回休眠模式电平，下次重试开头的 SetMode(0) 就是一个
-         真实下降沿，强制 E22 重新锁存工作模式。 */
+      /* 冷启动可能错过模式脚下降沿。重试前置高，使下次进入普通模式产生真实下降沿。 */
       BSP_LoRa_SetMode(3U);
       return LORA_RESULT_IO_ERROR;
     }
@@ -817,7 +819,7 @@ uint8_t Lora_E22_IsTransportIdle(void)
 
 Lora_Result_t Lora_E22_Send(const uint8_t *data, uint16_t len)
 {
-  if (data == 0 || len == 0U || len > LORA_E22_TX_BUF_SIZE) { return LORA_RESULT_INVALID_PARAM; }
+  if (data == 0 || len == 0U || len > sizeof(s_tx_pending)) { return LORA_RESULT_INVALID_PARAM; }
   if (s_initialized == 0U || !Lora_E22_ConfigReady() || Lora_E22_ConfigBusy()) { return LORA_RESULT_BUSY; }
   if (!Lora_E22_FrameAllowed(data,len)) { return LORA_RESULT_INVALID_PARAM; }
   if ((s_aux_present == 0U) || (s_local_failed != 0U)) { return LORA_RESULT_IO_ERROR; }

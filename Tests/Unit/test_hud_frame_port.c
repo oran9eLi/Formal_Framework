@@ -97,7 +97,8 @@ static void TestCompleteAndOtherRegion(void)
     AssertOldHud();assert(s_calls==1U && LvPortDisp_FinishHudFrame()==0U);
   }
   assert(s_ready_calls==18U);before=s_calls;s_test_disp.inv_p=0U;
-  assert(LvPortDisp_FinishHudFrame()==1U && s_calls-before==258U);
+  /* 800×16 的空闲绘图缓冲一次容纳 49 个完整 HUD 行。 */
+  assert(LvPortDisp_FinishHudFrame()==1U && s_calls-before==6U);
   for(y=0U;y<258U;y++) { for(x=0U;x<258U;x++) { assert(s_gram[(uint32_t)(y+64U)*800U+x+26U]==Pixel(x,y)); } }
   LvPortDisp_GetFlushTime(&total,&maximum);assert(total>0U && maximum>0U);
   assert(!s_hud_batch.active && LvPortDisp_FinishHudFrame()==0U);

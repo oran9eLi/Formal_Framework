@@ -141,8 +141,8 @@ static void RunCase(lv_draw_sw_ctx_t *ctx,int roll,int pitch,int yaw,unsigned va
           (row+h==258U?DISPLAY_HUD_CAPTURE_READY:DISPLAY_HUD_CAPTURE_MORE));
       assert(s_write_calls==0U);
     }
-    assert(Display_HudPresent_CommitFrame());assert(!Display_HudPresent_IsBuilding());
-    assert(s_write_calls>0U && memcmp(s_gram,s_full,sizeof(s_full))==0);
+    assert(Display_HudPresent_CommitFrame((uint16_t *)s_band,TEST_HUD_SIZE*49U));assert(!Display_HudPresent_IsBuilding());
+    assert(s_write_calls==6U && memcmp(s_gram,s_full,sizeof(s_full))==0);
     if(memcmp(s_full,s_partial,sizeof(s_full))!=0) {
       uint32_t i;
       for(i=0U;i<TEST_HUD_PIXELS;i++) {

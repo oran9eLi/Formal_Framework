@@ -31,14 +31,14 @@ static void Lab_Stop(Px4Lite_LabResult_t result)
   if(s_state.running || s_state.pending || s_state.result!=result) { s_state.generation++; }
   s_state.running=0U; s_state.pending=0U; s_state.result=result; Px4Lite_MavlinkCancelLabGroup();
 }
-/** @brief 固定范围和保守空口预算，基于课堂 9600 bit/s、40% 上限。 */
+/** @brief 普通教学组按本地串口预算限制，预留基础广播容量。 */
 static uint8_t Lab_Valid(const Px4Lite_LabRequest_t *r)
 {
   uint32_t bytes;
   if(r->data>PX4LITE_LAB_ENVIRONMENT || !(r->interval_ms==1000U || r->interval_ms==2000U || r->interval_ms==5000U || r->interval_ms==10000U)) { return 0U; }
   bytes=(r->data==PX4LITE_LAB_POWER)?156U:((r->data==PX4LITE_LAB_ENVIRONMENT)?100U:90U);
   /* 基础广播预留 40 byte/s；按 10 bit/byte 与完整最长帧留有余量。 */
-  return ((bytes*1000U/r->interval_ms+40U)*10U*100U<=PX4LITE_LORA_LAB_AIR_BPS*PX4LITE_LORA_TX_DUTY_LIMIT_PCT)?1U:0U;
+  return ((bytes*1000U/r->interval_ms+40U)*10U<=PX4LITE_LORA_USABLE_BUDGET_BPS)?1U:0U;
 }
 /** @brief 初始化只建立会话，不影响已从 Flash 加载的本次身份。 */
 void Px4Lite_LoraLabInit(uint32_t now_ms)
@@ -60,7 +60,11 @@ Px4Lite_Result_t Px4Lite_LoraLabRequest(const Px4Lite_LabRequest_t *request)
     if(!s_stop_request || request->operation==PX4LITE_LAB_SILENT) { s_request=*request; }
     s_stop_request=1U; s_request_valid=0U;
   }
-  else if(request->operation<=PX4LITE_LAB_RESTORE && s_published.test.mode!=PX4LITE_LAB_MODE_NORMAL) {
+  else if(request->operation<=PX4LITE_LAB_RESTORE && s_published.test.mode!=PX4LITE_LAB_MODE_NORMAL &&
+          !(LORA_RADIO_T12S && request->operation==PX4LITE_LAB_APPLY_CHANNEL &&
+            s_published.test.mode==PX4LITE_LAB_MODE_SILENT && !s_published.test.configuring &&
+            !s_published.test.draining && !s_published.address.busy && !s_published.radio.busy &&
+            s_published.radio.channel_known && !s_published.radio.fixed_verified)) {
     result=PX4LITE_NOT_READY;
   }
   else if(request->operation==PX4LITE_LAB_TEST_START &&
@@ -69,7 +73,7 @@ Px4Lite_Result_t Px4Lite_LoraLabRequest(const Px4Lite_LabRequest_t *request)
            !Lora_TxPowerAllowed(s_published.radio.channel_known, s_published.radio.tx_power_dbm))) {
     result=PX4LITE_NOT_READY;
   }
-  else if(request->operation==PX4LITE_LAB_TEST_APPLY && request->profile>PX4LITE_LAB_PACKET_64) {
+  else if(request->operation==PX4LITE_LAB_TEST_APPLY && request->profile>=PX4LITE_LAB_PROFILE_COUNT) {
     result=PX4LITE_INVALID_PARAM;
   }
   else if(request->operation>=PX4LITE_LAB_TEST_APPLY &&
@@ -113,6 +117,19 @@ static Px4Lite_LabResult_t Lab_CheckTx(void)
   return PX4LITE_LAB_STOPPED;
 }
 
+static void Lab_ApplyChannel(uint8_t channel,uint32_t now_ms)
+{
+  s_channel_target=channel;
+  if(Px4Lite_LoRaApplyChannel(channel,now_ms)!=PX4LITE_OK) {
+    s_state.result=PX4LITE_LAB_ERROR;
+    Px4Lite_LocalMsgLogEvent(PX4LITE_LOGMSG_CHANNEL_FAILED,now_ms,0U,PX4LITE_MODULE_LORA,0U);
+    return;
+  }
+  Px4Lite_LoRaCopyConfig(&s_state.radio);
+  s_channel_request=s_state.radio.request_id;
+  s_channel_waiting=1U;
+}
+
 /** @brief 配置及手动操作在 CommTask 内串行执行，每周期复核发送条件，解除限制不自动启动。 */
 void Px4Lite_LoraLabRun(uint32_t now_ms)
 {
@@ -147,14 +164,17 @@ void Px4Lite_LoraLabRun(uint32_t now_ms)
   if(s_state.test.mode!=PX4LITE_LAB_MODE_NORMAL ||
      ((stop || valid) && request.operation>=PX4LITE_LAB_TEST_APPLY)) {
     if(s_state.test.mode==PX4LITE_LAB_MODE_NORMAL && request.operation==PX4LITE_LAB_NORMAL &&
-       s_state.radio.ready && s_state.radio.channel_known && !s_state.radio.busy &&
-       !s_state.radio.fixed_transmission && !s_state.radio.lbt_enabled &&
-       s_state.radio.air_bps==9600U && s_state.radio.packet_bytes==240U) { Lab_Publish(); return; }
+       Px4Lite_LoraLabNormalReady(&s_state.radio)) { Lab_Publish(); return; }
     if(s_state.running || s_state.pending) {
       Px4Lite_LocalMsgLogEvent(PX4LITE_LOGMSG_LAB_STOP,now_ms,0U,PX4LITE_MODULE_LORA,0U);
       Lab_Stop(PX4LITE_LAB_STOPPED);
     }
-    Px4Lite_LoraTestStep(&s_state,(stop || valid) ? &request : NULL,now_ms);
+    if(LORA_RADIO_T12S && valid && request.operation==PX4LITE_LAB_APPLY_CHANNEL) {
+      /* 出厂预设导致专项失败后可在静默中初始化，普通发送仍须显式 Normal。 */
+      Lab_ApplyChannel(request.channel,now_ms);
+    } else {
+      Px4Lite_LoraTestStep(&s_state,(stop || valid) ? &request : NULL,now_ms);
+    }
     if(stop || valid || s_state.radio.generation!=s_published.radio.generation ||
        memcmp(&s_state.test,&s_published.test,sizeof(s_state.test))!=0) { s_state.generation++; }
     Lab_Publish();
@@ -195,10 +215,7 @@ void Px4Lite_LoraLabRun(uint32_t now_ms)
         }
       }
       if(request.operation!=PX4LITE_LAB_SAVE_NODE) {
-        s_channel_target=(request.operation==PX4LITE_LAB_RESTORE)?23U:request.channel;
-        result=Px4Lite_LoRaApplyChannel((request.operation==PX4LITE_LAB_RESTORE)?23U:request.channel,now_ms);
-        if(result!=PX4LITE_OK) { s_state.result=PX4LITE_LAB_ERROR; Px4Lite_LocalMsgLogEvent(PX4LITE_LOGMSG_CHANNEL_FAILED,now_ms,0U,PX4LITE_MODULE_LORA,0U); }
-        else { Px4Lite_LoRaCopyConfig(&s_state.radio); s_channel_request=s_state.radio.request_id; s_channel_waiting=1U; }
+        Lab_ApplyChannel((request.operation==PX4LITE_LAB_RESTORE)?PX4LITE_LAB_DEFAULT_CHANNEL:request.channel,now_ms);
       }
     } else if(request.operation==PX4LITE_LAB_SEND || request.operation==PX4LITE_LAB_START) {
       if(tx_block != PX4LITE_LAB_STOPPED) { s_state.result=tx_block; }

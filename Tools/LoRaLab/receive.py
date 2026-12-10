@@ -109,6 +109,7 @@ class Stats:
     duplicates: int = 0
     reordered: int = 0
     ranges: list = field(default_factory=list)
+    length_counts: dict = field(default_factory=dict)
 
     @property
     def missing(self):
@@ -116,7 +117,7 @@ class Stats:
             return 0
         return self.ranges[-1][1] - self.ranges[0][0] + 1 - self.unique
 
-    def add(self, seq):
+    def add(self, seq, frame_length):
         ranges = self.ranges
         if ranges:
             high = ranges[-1][1]
@@ -128,6 +129,7 @@ class Stats:
         late = bool(ranges and seq < ranges[-1][1])
         self.reordered += int(late)
         self.unique += 1
+        self.length_counts[frame_length] = self.length_counts.get(frame_length, 0) + 1
         left = pos - 1 if pos and ranges[pos - 1][1] == seq - 1 else pos
         right = pos + 1 if pos < len(ranges) and ranges[pos][0] == seq + 1 else pos
         lo = ranges[left][0] if left < pos else seq
@@ -153,12 +155,19 @@ class Monitor:
             return f"非本机目标，未计入  {label}"
         key = (packet.device, packet.round_id, target)
         stats = self.groups.setdefault(key, Stats())
-        return f"{stats.add(packet.sequence)}  {label}  {summary(stats)}"
+        result = stats.add(packet.sequence, packet.length)
+        return f"{result}  {label}  {summary(stats)}"
 
 
-def summary(stats):
+def summary(stats, include_lengths=False):
+    detail = ""
+    if include_lengths:
+        sizes = sorted(stats.length_counts.items())
+        total = sum(length * count for length, count in sizes)
+        detail = " 帧长分布=" + "、".join(f"{length}B×{count}" for length, count in sizes)
+        detail += f" 去重帧字节={total}B"
     return (f"实收去重={stats.unique} 重复={stats.duplicates} "
-            f"序号间缺失={stats.missing} 乱序={stats.reordered}")
+            f"序号间缺失={stats.missing} 乱序={stats.reordered}{detail}")
 
 
 def receiver_exe():
@@ -259,7 +268,7 @@ def main(argv=None):
     for packet in parser.feed(b"", final=True):
         print(arrival + monitor.observe(packet))
     for (device, run, target), stats in sorted(monitor.groups.items()):
-        print(f"汇总  设备={device} 轮={run} 目标={target}  {summary(stats)}")
+        print(f"汇总  设备={device} 轮={run} 目标={target}  {summary(stats, include_lengths=True)}")
     print(f"有效分组={len(monitor.groups)} 非本机目标={monitor.foreign} "
           f"CRC错误={parser.bad_crc} 格式错误={parser.bad_format} 不完整={parser.truncated}")
     return 0

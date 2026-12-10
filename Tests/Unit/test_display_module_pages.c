@@ -461,7 +461,7 @@ static void TestSelectedLoraPeer(void)
   Display_LvglUpdateComm();
   assert(strcmp(lv_label_get_text(s_row_labels[0]), "RX node / waiting") == 0);
   AssertLabelContains(s_page_info, "Actual CH N/A");
-  s_framework_lab.radio.channel = 26U;
+  s_framework_lab.radio.channel = s_comm_channels[1];
   s_framework_lab.radio.channel_known = 1U;
   s_framework_lab.crc_errors = 7U;
   s_framework_lab.rx_drops = 4U;
@@ -475,7 +475,7 @@ static void TestSelectedLoraPeer(void)
   s_framework_peer.rx_loss_rate_x10 = 125U;
   Display_LvglUpdateComm();
   assert(strcmp(lv_label_get_text(s_row_labels[0]), "RX node 21 / Receiving / Frames 36") == 0);
-  AssertLabelContains(s_page_info, "Actual CH 26");
+  AssertLabelContains(s_page_info, LORA_RADIO_T12S ? "Actual CH 5" : "Actual CH 26");
   AssertLabelContains(s_row_labels[1], "Peer heartbeat 80 ms ago");
   AssertLabelContains(s_row_labels[1], "Peer loss est. 12.5%");
   AssertLabelContains(s_row_labels[2], "CRC errors 7");
@@ -528,7 +528,7 @@ static void TestLoraPowerWarning(void)
   radio->tx_power_dbm = 30U;
   Display_LvglLayoutComm();
   AssertLabelContains(s_row_labels[4], "TX BLOCKED (30 dBm)");
-  AssertLabelContains(s_row_labels[4], "Please set TX power to 21 dBm or less.");
+  AssertLabelContains(s_row_labels[4], LORA_RADIO_T12S ? "4 dBm or less." : "21 dBm or less.");
   for (i = 0U; i < 6U; ++i) {
     assert(!!(s_buttons[i].obj->state & LV_STATE_DISABLED) == (i == 3U || i == 4U));
   }
@@ -549,7 +549,7 @@ static void TestLoraPowerWarning(void)
   assert(!strstr(lv_label_get_text(s_row_labels[4]), "24 dBm"));
   UiLabRequest(PX4LITE_LAB_START);
   assert(s_lab_requests == 1U);
-  radio->tx_power_dbm = 21U;
+  radio->tx_power_dbm = LORA_TX_MAX_DBM;
   radio->channel_known = 1U;
   s_framework_lab.result = PX4LITE_LAB_STOPPED;
   Display_LvglUpdateComm();
@@ -579,23 +579,35 @@ static void TestLoraConfigReadback(void)
 
   memset(radio, 0, sizeof(*radio));
   radio->channel_known = 1U;
-  radio->channel = 26U;
-  radio->center_khz = 436125U;
+  radio->channel = s_comm_channels[1];
+  radio->center_khz = LORA_RADIO_T12S ? 2425000U : 436125U;
   radio->uart_baud = 19200U;
   radio->uart_format = 2U;
-  radio->air_bps = 2400U;
+  radio->air_bps = LORA_RADIO_T12S ? LORA_T12S_AIR_BPS : 2400U;
   radio->packet_bytes = 64U;
-  radio->tx_power_dbm = 24U;
+  radio->tx_power_dbm = LORA_RADIO_T12S ? 12U : 24U;
   radio->radio_address = 4660U;
   radio->net_id = 7U;
   radio->fixed_transmission = 1U;
   radio->result = 3U;
   Display_LvglUpdateComm();
   AssertLabelContains(s_page_info, "Profile mismatch");
+#if LORA_RADIO_T12S
+  AssertLabelContains(s_row_labels[3], "Actual CH 5 / 2425.000 MHz");
+  AssertLabelContains(s_row_labels[4], "UART 19200 8E1 / Air 2000.0 kbps");
+  AssertLabelContains(s_row_labels[5], "12 dBm");
+  AssertLabelContains(s_row_labels[5], "Apply CH");
+  AssertLabelContains(s_row_labels[6], "Addr 4660 / Fixed");
+  assert(!strstr(lv_label_get_text(s_row_labels[5]), "Packet"));
+  assert(!strstr(lv_label_get_text(s_row_labels[6]), "NETID"));
+  UiLabRequest(PX4LITE_LAB_APPLY_CHANNEL);
+  assert(s_last_operation == PX4LITE_LAB_APPLY_CHANNEL && s_last_lab_request.channel == s_comm_channels[s_comm_channel_index]);
+#else
   AssertLabelContains(s_row_labels[3], "Actual CH 26 / 436.125 MHz");
   AssertLabelContains(s_row_labels[4], "UART 19200 8E1 / Air 2.4 kbps");
   AssertLabelContains(s_row_labels[5], "24 dBm / Packet 64 B");
   AssertLabelContains(s_row_labels[6], "Addr 4660 / NETID 7 / Fixed");
+#endif
 
   radio->channel_known = 0U;
   radio->busy = 1U;
@@ -629,8 +641,9 @@ static void RadioLayout(void)
 {
   unsigned i, j;
   CompleteLayout();
-  /* 6 个常驻导航、2 个页头按钮、可选 Inspect，加上七个通信控件。 */
-  assert(s_button_used == UI_NAV_COUNT + 2U + !!PX4LITE_ENABLE_LOCAL_CAPTURE + 7U);
+  /* T12S 只有一个基准模式，设置页省去配置档位按钮。 */
+  assert(s_button_used == UI_NAV_COUNT + 2U + !!PX4LITE_ENABLE_LOCAL_CAPTURE + 7U -
+                          (LORA_RADIO_T12S && s_radio_view == UI_RADIO_SETUP));
   assert(s_button_used <= UI_BUTTON_COUNT && s_label_used <= UI_LABEL_COUNT);
   assert(s_row_labels[UI_ALARM_SUMMARY_ROW] && s_row_labels[UI_ALARM_SUMMARY_ROW + 1U]);
   for (i = UI_NAV_COUNT; i < s_button_used; i++) {
@@ -661,6 +674,7 @@ static void TestRadioExperiment(void)
 {
   Px4Lite_LoRaConfig_t *radio = &s_framework_lab.radio;
   Px4Lite_LabTest_t *test = &s_framework_lab.test;
+  const uint8_t profile = LORA_RADIO_T12S ? PX4LITE_LAB_BASELINE : PX4LITE_LAB_PACKET_64;
   unsigned submitted;
   memset(&s_framework_lab, 0, sizeof(s_framework_lab));
   s_lab_requests = 0U;
@@ -688,11 +702,22 @@ static void TestRadioExperiment(void)
   AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT)->label, "Count: 50");
   RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT);
   RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET)->label, "Broadcast FFFF");
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT)->label, "Continuous");
+#if LORA_RADIO_T12S
+  for (unsigned i = UI_NAV_COUNT; i < s_button_used; ++i) {
+    assert(s_buttons[i].action != UI_ACTION_RADIO_SETTING || s_buttons[i].argument != UI_RADIO_PROFILE);
+  }
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->label, "32 B");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->label, "64 B");
+  RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
+  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->label, "96 B");
+#else
   RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE);
   RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH);
   RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL);
-  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET)->label, "Broadcast FFFF");
-  AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT)->label, "Continuous");
   AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE)->label, "LBT");
   AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH)->label, "128 B");
   AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL)->label, "5 s");
@@ -711,35 +736,37 @@ static void TestRadioExperiment(void)
   AssertLabelContains(s_row_labels[5], "96 B and 2 s");
   RadioClick(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE);
   AssertLabelContains(RadioButton(UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE)->label, "Packet 64");
+#endif
   RadioClick(UI_ACTION_RADIO_VIEW, UI_RADIO_RUN);
   assert(!s_lab_requests);
-  radio->channel_known = 1U; radio->channel = 29U; radio->tx_power_dbm = 21U;
-  radio->air_bps = 9600U; radio->packet_bytes = 240U;
+  radio->channel_known = 1U; radio->channel = s_comm_channels[2]; radio->tx_power_dbm = LORA_TX_MAX_DBM;
+  radio->air_bps = PX4LITE_LORA_AIR_RATE_BPS; radio->packet_bytes = LORA_RADIO_T12S ? 0U : 240U;
   RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_APPLY);
   assert(s_lab_requests == 1U && s_last_operation == PX4LITE_LAB_TEST_APPLY);
-  assert(s_last_lab_request.profile == PX4LITE_LAB_PACKET_64 && !s_last_lab_request.channel);
+  assert(s_last_lab_request.profile == profile && !s_last_lab_request.channel);
   AssertLabelContains(s_row_labels[2], "N/A");
   test->mode = PX4LITE_LAB_MODE_TEST; test->configuring = 1U;
   RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
   AssertLabelContains(s_page_info, "Verifying");
   assert(s_lab_requests == 1U);
-  test->configuring = 0U; test->verified = 1U; test->profile = PX4LITE_LAB_PACKET_64;
+  test->configuring = 0U; test->verified = 1U; test->profile = profile;
   radio->fixed_verified = radio->fixed_transmission = 1U;
+  radio->test_profile = UINT8_MAX;
   RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
   assert(s_lab_requests == 1U);
-  radio->test_profile = test->profile; radio->packet_bytes = 64U;
+  radio->test_profile = test->profile; radio->packet_bytes = LORA_RADIO_T12S ? 0U : 64U;
   radio->tx_power_dbm = 24U;
   RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
   AssertLabelContains(s_row_labels[1], "24 dBm");
   AssertLabelContains(s_row_labels[4], "TX blocked");
-  radio->tx_power_dbm = 21U; radio->channel = 28U;
+  radio->tx_power_dbm = LORA_TX_MAX_DBM; radio->channel = 28U;
   RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
   AssertLabelContains(s_row_labels[4], "classroom channel");
   assert(s_lab_requests == 1U);
-  radio->channel = 29U;
+  radio->channel = s_comm_channels[2];
   Display_LvglUpdateComm();
-  AssertLabelContains(s_row_labels[1], "CH 29");
-  AssertLabelContains(s_row_labels[1], "Packet 64 B");
+  AssertLabelContains(s_row_labels[1], LORA_RADIO_T12S ? "CH 8" : "CH 29");
+  AssertLabelContains(s_row_labels[1], LORA_RADIO_T12S ? "Air 2000 kbps" : "Packet 64 B");
   assert(!(RadioButton(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START)->obj->state & LV_STATE_DISABLED));
   RadioClick(UI_ACTION_RADIO_COMMAND, PX4LITE_LAB_TEST_START);
   assert(s_lab_requests == 2U && s_last_operation == PX4LITE_LAB_TEST_START);

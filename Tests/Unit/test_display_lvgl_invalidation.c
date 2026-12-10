@@ -16,6 +16,7 @@ static lv_obj_t sd_label, sd_dot;
 static const char *sd_label_text;
 static lv_color_t sd_color;
 static unsigned sd_repaints;
+static unsigned binding_reads;
 static Px4Lite_State_t sd_status;
 static Px4Lite_Result_t sd_result;
 static lv_obj_t gnss_label, gnss_dot;
@@ -43,6 +44,7 @@ Px4Lite_Result_t App_GetModuleStatus(Px4Lite_ModuleId_t id, Px4Lite_ModuleStatus
 /** @brief 模拟 LVGL 返回已绑定的静态文字。 */
 char *lv_label_get_text(const lv_obj_t *obj)
 {
+  ++binding_reads;
   if (obj == &gnss_label) { return (char *)gnss_label_text; }
   assert(obj == &sd_label);
   return (char *)sd_label_text;
@@ -245,6 +247,25 @@ static void TestGnssIndicatorTiming(void)
   assert(gnss_repaints == 4U && gnss_text_updates == 4U);
 }
 
+/** @brief 已隐藏的槽保留上页指针，改写文本只需查找并标记本页可见绑定。 */
+static void TestVisibleTextBindings(void)
+{
+  unsigned i;
+  sd_label_text = "updated";
+  gnss_label_text = "other";
+  for (i = 0U; i < UI_LABEL_COUNT; ++i) { s_labels[i] = &sd_label; }
+  for (i = 0U; i < UI_BUTTON_COUNT; ++i) { s_buttons[i].label = &gnss_label; }
+  s_buttons[2].label = &sd_label;
+  s_label_used = 2U;
+  s_button_used = UI_NAV_COUNT;
+  memset(s_text_pending, 0, sizeof(s_text_pending));
+  binding_reads = 0U;
+  UiMarkTextChanged(sd_label_text);
+  assert(binding_reads == s_label_used + s_button_used);
+  assert(s_text_pending[0] == 3U && s_text_pending[UI_LABEL_COUNT / 8U] == 4U);
+  for (i = 1U; i < UI_LABEL_COUNT / 8U; ++i) { assert(!s_text_pending[i]); }
+}
+
 /** @brief 主机入口，不访问板级总线或创建任务。 */
 int main(void)
 {
@@ -253,6 +274,7 @@ int main(void)
   TestGnssIndicatorTiming();
   TestValueText();
   TestNavigation();
+  TestVisibleTextBindings();
   puts("Display refresh PASS: GNSS 50ms / other indicators 250ms / RX error / rollover / label reuse / navigation");
   return 0;
 }

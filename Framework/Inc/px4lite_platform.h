@@ -510,7 +510,7 @@ typedef struct {
   uint8_t channel; /**< 实际 CH，0..83。 */
   uint32_t center_khz; /**< 信道中心频率，kHz。 */
   uint32_t uart_baud; /**< 模块正常模式串口速率，bit/s。 */
-  uint16_t air_bps; /**< 空中速率，bit/s。 */
+  uint32_t air_bps; /**< 实际空中速率，bit/s。 */
   uint16_t radio_address; /**< 模块地址，区别于 MAVLink Node ID。 */
   uint8_t net_id; /**< 无线网络 ID，0..255。 */
   uint8_t uart_format; /**< 0 为 8N1，1 为 8O1，2 为 8E1。 */

@@ -30,6 +30,25 @@ void Px4Lite_LoraTestInit(Px4Lite_LabTest_t *test)
   test->interval_ms = 2000U;
 }
 
+/** 只校验当前型号实际具有的参数；T12S 的普通包没有 E22 的分包寄存器。 */
+static uint8_t TestProfileMatches(const Px4Lite_LoRaConfig_t *r, uint8_t profile)
+{
+#if LORA_RADIO_T12S
+  return (uint8_t)(profile == PX4LITE_LAB_BASELINE && r->air_bps == LORA_T12S_AIR_BPS);
+#else
+  return (uint8_t)(r->net_id == 0U &&
+      r->air_bps == (profile == PX4LITE_LAB_AIR_4800 ? 4800U : 9600U) &&
+      r->packet_bytes == (profile == PX4LITE_LAB_PACKET_64 ? 64U : 240U) &&
+      r->lbt_enabled == (profile == PX4LITE_LAB_LBT));
+#endif
+}
+
+uint8_t Px4Lite_LoraLabNormalReady(const Px4Lite_LoRaConfig_t *r)
+{
+  return (uint8_t)(r->ready && r->channel_known && !r->busy && !r->fixed_transmission &&
+      !r->fixed_verified && TestProfileMatches(r, PX4LITE_LAB_BASELINE));
+}
+
 /** @brief 核对可观察字段及本机身份，不把定点地址当作 MAVLink 节点号。 */
 static uint8_t TestRadioMatches(const Px4Lite_LoRaConfig_t *r, uint8_t fixed, uint8_t profile)
 {
@@ -37,25 +56,25 @@ static uint8_t TestRadioMatches(const Px4Lite_LoRaConfig_t *r, uint8_t fixed, ui
       r->request_id == s_trial.request_id && r->completed_request_id == s_trial.request_id &&
       r->completed_result == 2U && r->fixed_verified == fixed && r->fixed_transmission == fixed &&
       r->test_profile == profile && r->channel_known &&
-      (r->channel == 23U || r->channel == 26U || r->channel == 29U || r->channel == 32U) &&
-      r->radio_address == 0U && r->net_id == 0U && r->uart_baud == 9600U && r->uart_format == 0U &&
-      r->air_bps == (profile == PX4LITE_LAB_AIR_4800 ? 4800U : 9600U) &&
-      r->packet_bytes == (profile == PX4LITE_LAB_PACKET_64 ? 64U : 240U) &&
-      r->lbt_enabled == (profile == PX4LITE_LAB_LBT) &&
+      Px4Lite_LoraLabChannelValid(r->channel) &&
+      r->radio_address == 0U && r->uart_baud == PX4LITE_LORA_UART_BAUD_BPS && r->uart_format == 0U &&
+      TestProfileMatches(r, profile) &&
       (!fixed || Lora_TxPowerAllowed(r->channel_known, r->tx_power_dbm)) && Px4Lite_LoRaIsPresent());
 }
 
 /** @brief 参数白名单与发送预算独立于屏幕，禁止伪造请求跳过对比条件。 */
-static uint8_t TestValid(const Px4Lite_LabRequest_t *r, uint16_t air_bps)
+static uint8_t TestValid(const Px4Lite_LabRequest_t *r, uint32_t air_bps)
 {
-  if (r->profile > PX4LITE_LAB_PACKET_64 ||
+  if (r->profile >= PX4LITE_LAB_PROFILE_COUNT ||
       (r->target != 1U && r->target != 2U && r->target != UINT16_MAX) ||
-      (r->length != 32U && r->length != 64U && r->length != 96U && r->length != 128U) ||
+      !Px4Lite_LoraLabLengthValid(r->length) ||
       (r->interval_ms != 1000U && r->interval_ms != 2000U && r->interval_ms != 5000U) ||
       (r->count != 0U && r->count != 10U && r->count != 50U && r->count != 100U)) { return 0U; }
   if (r->profile >= PX4LITE_LAB_AIR_4800 && (r->length != 96U || r->interval_ms != 2000U)) { return 0U; }
-  return (uint8_t)((r->length + 3U) * 10U * 1000U * 100U <=
-                   (uint32_t)air_bps * r->interval_ms * PX4LITE_LORA_TX_DUTY_LIMIT_PCT);
+  /* 两跳串行，按较慢的一跳预留占空预算；合法间隔均为整秒。 */
+  if (air_bps > PX4LITE_LORA_UART_BAUD_BPS) { air_bps = PX4LITE_LORA_UART_BAUD_BPS; }
+  return (uint8_t)((r->length + 3U) * 10U * 100U <=
+                   air_bps * (r->interval_ms / 1000U) * PX4LITE_LORA_TX_DUTY_LIMIT_PCT);
 }
 
 /** @brief 停止本轮，已交给硬件的帧只观察收尾，禁止重放待发内容。 */
@@ -89,13 +108,11 @@ static void TestApply(Px4Lite_LabSnapshot_t *s, const Px4Lite_LabRequest_t *r, u
   t->failed = 0U;
   t->profile = restore ? PX4LITE_LAB_BASELINE : r->profile;
   /* 普通模式只按了 Silent，不改写任何寄存器即可恢复原本已确认的透明设置。 */
-  if (restore && !s->radio.busy && s->radio.ready && s->radio.channel_known &&
-      !s->radio.fixed_transmission && !s->radio.fixed_verified && !s->radio.lbt_enabled &&
-      s->radio.air_bps == 9600U && s->radio.packet_bytes == 240U && Px4Lite_LoRaIsPresent()) {
+  if (restore && Px4Lite_LoraLabNormalReady(&s->radio) && Px4Lite_LoRaIsPresent()) {
     t->mode = PX4LITE_LAB_MODE_NORMAL;
     return;
   }
-  if (s->address.busy || s->radio.busy || t->profile > PX4LITE_LAB_PACKET_64 ||
+  if (s->address.busy || s->radio.busy || t->profile >= PX4LITE_LAB_PROFILE_COUNT ||
       Px4Lite_LoRaTestProfile((uint8_t)!restore, t->profile, now) != PX4LITE_OK) {
     TestFail(t);
     return;

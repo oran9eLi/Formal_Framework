@@ -203,7 +203,7 @@ static Px4Lite_LabData_t s_comm_data=PX4LITE_LAB_ATTITUDE;
 static Px4Lite_LabSnapshot_t s_comm_state;
 static uint8_t s_comm_tx_blocked; /**< 仅用于实验页按钮外观，发射前由会话和驱动独立复核。 */
 static const uint32_t s_comm_intervals[4]={1000U,2000U,5000U,10000U};
-static const uint8_t s_comm_channels[4]={23U,26U,29U,32U};
+static const uint8_t s_comm_channels[]={PX4LITE_LAB_CHANNELS};
 static uint32_t s_next_comm_ms;
 static uint32_t s_next_module_page_ms;
 static App_ModuleExperimentDisplay_t s_module_experiment;
@@ -227,8 +227,13 @@ static uint8_t s_radio_view, s_radio_target, s_radio_profile;
 static uint8_t s_radio_length = 2U, s_radio_interval = 1U, s_radio_count = 2U;
 static const uint16_t s_radio_targets[] = {1U, 2U, 0xFFFFU};
 static const char * const s_radio_names[] = {"A (1)", "B (2)", "Broadcast FFFF"};
+#if LORA_RADIO_T12S
+static const char * const s_radio_profiles[] = {"T12S"};
+static const uint16_t s_radio_lengths[] = {32U, 64U, 96U};
+#else
 static const char * const s_radio_profiles[] = {"Baseline", "LBT", "Air 4.8", "Packet 64"};
 static const uint16_t s_radio_lengths[] = {32U, 64U, 96U, 128U};
+#endif
 static const struct {
   uint16_t frames;
   const char *label;
@@ -330,16 +335,20 @@ static uint8_t UiIsPrimaryExperimentPage(void)
   return (uint8_t)(s_current_lvgl_page == DISPLAY_HMI_PAGE_HIDDEN || UiHasExperimentReadings());
 }
 
-/** @brief 在覆盖静态文本前标记全部绑定标签；仅显示任务调用。 */
+/** @brief 文本缓冲可能被多个可见对象共享，每个绑定都要独立重算。 */
+static void UiMarkBoundText(lv_obj_t *obj, uint16_t slot, const char *text)
+{
+  if (obj && lv_label_get_text(obj) == text) {
+    s_text_pending[slot / 8U] |= (uint8_t)(1U << (slot % 8U));
+  }
+}
+
+/** @brief 在覆盖静态文本前检查当前页绑定；布局重建时会重新标记所有槽。 */
 static void UiMarkTextChanged(const char *text)
 {
   uint16_t i;
-  for (i = 0U; i < UI_TEXT_SLOT_COUNT; i++) {
-    lv_obj_t *obj = (i < UI_LABEL_COUNT) ? s_labels[i] : s_buttons[i - UI_LABEL_COUNT].label;
-    if (obj && lv_label_get_text(obj) == text) {
-      s_text_pending[i / 8U] |= (uint8_t)(1U << (i % 8U));
-    }
-  }
+  for (i = 0U; i < s_label_used; i++) { UiMarkBoundText(s_labels[i], i, text); }
+  for (i = 0U; i < s_button_used; i++) { UiMarkBoundText(s_buttons[i].label, UI_LABEL_COUNT + i, text); }
 }
 
 /**
@@ -1364,6 +1373,24 @@ static uint8_t UiValuesPending(void)
   return 0U;
 }
 
+/** @brief 只在有数值待更新时检查绘制预算；超时的字段留到下次优先处理。 */
+static void UiApplyPendingValues(uint32_t started_us, uint32_t budget_us)
+{
+  uint16_t first = s_value_cursor;
+  if (!UiValuesPending()) { return; }
+  do {
+    uint16_t id = s_value_cursor;
+    uint8_t mask = (uint8_t)(1U << (id % 8U));
+    if (s_value_pending[id / 8U] & mask) {
+      if (App_RuntimeGetUs() - started_us >= budget_us) { return; }
+      s_value_pending[id / 8U] &= (uint8_t)~mask;
+      Display_LvglApplyValue((Display_HmiVariableId_t)id);
+    }
+    s_value_cursor++;
+    if (s_value_cursor == DISPLAY_HMI_VAR_COUNT) { s_value_cursor = 0U; }
+  } while (s_value_cursor != first);
+}
+
 /** @brief 从启动池取标签；全部标签平铺于同一父对象，不重建父子关系。 */
 static lv_obj_t *UiLabel(const char *text, lv_coord_t x, lv_coord_t y, lv_coord_t w,
                          const lv_font_t *font, uint32_t color)
@@ -1646,14 +1673,7 @@ static void UiApplyExperimentDisplay(const App_ModuleExperimentDisplay_t *snapsh
 static uint8_t UiRadioLocked(void) { return (uint8_t)(s_radio_profile >= PX4LITE_LAB_AIR_4800); }
 
 /** @brief 仅使用当前实际课堂信道，专项请求不携带可编辑的信道。 */
-static uint8_t UiRadioClassChannel(void)
-{
-  unsigned int i;
-  for (i = 0U; i < sizeof(s_comm_channels) / sizeof(s_comm_channels[0]); i++) {
-    if (s_comm_state.radio.channel == s_comm_channels[i]) { return 1U; }
-  }
-  return 0U;
-}
+static uint8_t UiRadioClassChannel(void) { return Px4Lite_LoraLabChannelValid(s_comm_state.radio.channel); }
 
 /** @brief 发送以实际读回和已核验的本轮配置为准，不把点击 Apply 当作生效。 */
 static uint8_t UiRadioCanStart(void)
@@ -1683,10 +1703,12 @@ static void UiRadioClick(const UiButton_t *button)
     switch (button->argument) {
       case UI_RADIO_TARGET: s_radio_target = (uint8_t)((s_radio_target + 1U) % 3U); break;
       case UI_RADIO_PROFILE:
-        s_radio_profile = (uint8_t)((s_radio_profile + 1U) % 4U);
+        s_radio_profile = (uint8_t)((s_radio_profile + 1U) % PX4LITE_LAB_PROFILE_COUNT);
         if (UiRadioLocked()) { s_radio_length = 2U; s_radio_interval = 1U; }
         break;
-      case UI_RADIO_LENGTH: if (!UiRadioLocked()) { s_radio_length = (uint8_t)((s_radio_length + 1U) % 4U); } break;
+      case UI_RADIO_LENGTH:
+        if (!UiRadioLocked()) { s_radio_length = (uint8_t)((s_radio_length + 1U) % (sizeof(s_radio_lengths) / sizeof(s_radio_lengths[0]))); }
+        break;
       case UI_RADIO_INTERVAL: if (!UiRadioLocked()) { s_radio_interval = (uint8_t)((s_radio_interval + 1U) % 3U); } break;
       case UI_RADIO_COUNT: s_radio_count = (uint8_t)((s_radio_count + 1U) % 4U); break;
       default: return;
@@ -3080,8 +3102,12 @@ static void UiRadioLayout(void)
   (void)UiButton("Experiment", 638, 68, 136, 40, UI_ACTION_RADIO_VIEW, UI_RADIO_CLOSED, 0x173749);
   if (s_radio_view == UI_RADIO_SETUP) {
     (void)UiButton("< Run", 486, 68, 140, 40, UI_ACTION_RADIO_VIEW, UI_RADIO_RUN, 0x214C36);
+#if LORA_RADIO_T12S
+    (void)UiButton("", 26, 120, 748, 48, UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET, 0x173749);
+#else
     (void)UiButton("", 26, 120, 366, 48, UI_ACTION_RADIO_SETTING, UI_RADIO_TARGET, 0x173749);
     (void)UiButton("", 406, 120, 368, 48, UI_ACTION_RADIO_SETTING, UI_RADIO_PROFILE, 0x173749);
+#endif
     (void)UiButton("", 26, 181, 240, 46, UI_ACTION_RADIO_SETTING, UI_RADIO_LENGTH, 0x173749);
     (void)UiButton("", 280, 181, 240, 46, UI_ACTION_RADIO_SETTING, UI_RADIO_INTERVAL, 0x173749);
     (void)UiButton("", 534, 181, 240, 46, UI_ACTION_RADIO_SETTING, UI_RADIO_COUNT, 0x173749);
@@ -3145,7 +3171,9 @@ static void UiRadioUpdate(void)
   if (s_radio_view == UI_RADIO_SETUP) {
     (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Lab setup / %s", mode);
     (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "To: %s", s_radio_names[s_radio_target]);
+#if !LORA_RADIO_T12S
     (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Profile: %s", s_radio_profiles[s_radio_profile]);
+#endif
     (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Length: %u B", (unsigned int)s_radio_lengths[s_radio_length]);
     (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Interval: %lu s", (unsigned long)(s_comm_intervals[s_radio_interval] / 1000U));
     (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Count: %s", count);
@@ -3153,18 +3181,24 @@ static void UiRadioUpdate(void)
            "Tap a setting to cycle. Use 96 B and 2 s for a baseline comparison.");
   } else {
     const char *hint;
-    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "LoRa Lab / %s / %s", mode, state);
+    (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "Radio Lab / %s / %s", mode, state);
     (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "Plan   %s   /   %s   /   %u B   /   %lu s   /   %s",
                    s_radio_names[s_radio_target], s_radio_profiles[s_radio_profile],
                    (unsigned int)s_radio_lengths[s_radio_length], (unsigned long)(s_comm_intervals[s_radio_interval] / 1000U), count);
     if (radio->channel_known && radio->tx_power_dbm) {
+#if LORA_RADIO_T12S
+      (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Actual   CH %u   /   %u dBm   /   Air %lu kbps   /   %s",
+                     (unsigned int)radio->channel, (unsigned int)radio->tx_power_dbm,
+                     (unsigned long)(radio->air_bps / 1000U), radio->fixed_transmission ? "Fixed" : "Transparent");
+#else
       (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Actual   CH %u   /   %u dBm   /   Air %u.%u kbps   /   Packet %u B   /   LBT %s   /   %s",
                      (unsigned int)radio->channel, (unsigned int)radio->tx_power_dbm, (unsigned int)(radio->air_bps / 1000U),
                      (unsigned int)((radio->air_bps % 1000U) / 100U), (unsigned int)radio->packet_bytes,
                      radio->lbt_enabled ? "on" : "off", radio->fixed_transmission ? "Fixed" : "Transparent");
+#endif
     } else { (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Actual   CH N/A   /   Power N/A   /   Radio settings unavailable"); }
     (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Verified profile   %s   /   Regular TX %s",
-                   (test->verified && radio->channel_known && radio->fixed_verified && radio->test_profile < 4U) ?
+                   (test->verified && radio->channel_known && radio->fixed_verified && radio->test_profile < PX4LITE_LAB_PROFILE_COUNT) ?
                    s_radio_profiles[radio->test_profile] : "N/A", test->mode == PX4LITE_LAB_MODE_NORMAL ? "Normal" : "paused");
     if (test->round_id && test->count) {
       (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Round %lu   /   Queued %lu of %u   /   Errors %lu",
@@ -3175,7 +3209,7 @@ static void UiRadioUpdate(void)
                      test->round_id ? "   /   Continuous" : "");
     }
     if (!radio->channel_known || !radio->tx_power_dbm) { hint = "TX blocked. Waiting for a valid power reading."; }
-    else if (radio->tx_power_dbm > LORA_TX_MAX_DBM) { hint = "TX blocked. Set TX power to 21 dBm or less."; }
+    else if (radio->tx_power_dbm > LORA_TX_MAX_DBM) { hint = "TX blocked. Radio power exceeds the configured limit."; }
     else if (!UiRadioClassChannel()) { hint = "TX blocked. Select a classroom channel in Config."; }
     else if (test->configuring || radio->busy) { hint = "Waiting for radio readback. Start is disabled."; }
     else if (test->failed) { hint = "Configuration or TX failed. Check the radio and apply again."; }
@@ -3880,11 +3914,18 @@ static void UiCommRadioReadback(const Px4Lite_LoRaConfig_t *config, const char *
     (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "UART %lu %s / Air %u.%u kbps",
                    (unsigned long)config->uart_baud, uart_formats[config->uart_format],
                    (unsigned int)(config->air_bps / 1000U), (unsigned int)((config->air_bps % 1000U) / 100U));
+#if LORA_RADIO_T12S
+    (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "TX power %u dBm%s", (unsigned int)config->tx_power_dbm,
+                   !config->ready && !config->busy && !config->fixed_verified ? " / Use Apply CH" : "");
+    (void)UiFormat(s_row_text[6], UI_ROW_TEXT_LEN, "Addr %u / %s", (unsigned int)config->radio_address,
+                   config->fixed_transmission ? "Fixed" : "Transparent");
+#else
     (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "TX power %u dBm / Packet %u B",
                    (unsigned int)config->tx_power_dbm, (unsigned int)config->packet_bytes);
     (void)UiFormat(s_row_text[6], UI_ROW_TEXT_LEN, "Addr %u / NETID %u / %s",
                    (unsigned int)config->radio_address, (unsigned int)config->net_id,
                    config->fixed_transmission ? "Fixed" : "Transparent");
+#endif
   } else {
     if (config->busy && config->completed_result >= 4U) {
       (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Actual CH N/A / Busy (last: %s)",
@@ -4138,15 +4179,7 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
     UiText(s_freeze_label, s_motor_power_inhibited ? "Power inhibited" : s_control_feedback);
   } else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS) { UiText(s_freeze_label, s_control_feedback); }
   if (!s_layout_stage) {
-    uint16_t scanned = UiValuesPending() ? 0U : DISPLAY_HMI_VAR_COUNT;
-    while (scanned++ < DISPLAY_HMI_VAR_COUNT && App_RuntimeGetUs() - started_us < budget_us) {
-      uint16_t id = s_value_cursor;
-      s_value_cursor = (uint16_t)((s_value_cursor + 1U) % DISPLAY_HMI_VAR_COUNT);
-      if (s_value_pending[id / 8U] & (1U << (id % 8U))) {
-        s_value_pending[id / 8U] &= (uint8_t)~(1U << (id % 8U));
-        Display_LvglApplyValue((Display_HmiVariableId_t)id);
-      }
-    }
+    UiApplyPendingValues(started_us, budget_us);
   } else { LvPortDisp_BeginStep(started_us, 0U); }
   if (!experiment_closed && App_RuntimeGetUs()-started_us<budget_us) { Display_LvglHudService(now_ms); }
   handler_started_us = App_RuntimeGetUs();

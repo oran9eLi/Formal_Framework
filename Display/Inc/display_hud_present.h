@@ -88,10 +88,12 @@ Display_HudCaptureResult_t Display_HudPresent_Capture(uint16_t x,uint16_t y,uint
 
 /**
  * @brief 完整预检后集中解码同步提交258行，成功1、失败0。
- * @details 不等待RTOS节拍、不关中断；静态单行scratch仅显示任务访问。
+ * @param pixels 调用者提供的空闲 RGB565 工作区，函数返回后可立即复用。
+ * @param capacity 工作区容量，单位为像素，至少能容纳一整行（258 px）。
+ * @details 不等待RTOS节拍、不关中断；按工作区可容纳的完整行数设置LCD窗口。
  * 未完成/撤销/坏流在写屏前拒绝，提交中LCD失效则停止并作废。
  */
-uint8_t Display_HudPresent_CommitFrame(void);
+uint8_t Display_HudPresent_CommitFrame(uint16_t *pixels, uint32_t capacity);
 
 /** @brief 撤销在途帧，不写屏；重复中止无重复累计副作用。 */
 void Display_HudPresent_AbortFrame(void);

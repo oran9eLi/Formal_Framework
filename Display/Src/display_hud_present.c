@@ -50,9 +50,6 @@ static uint8_t s_hud_ccm_tail[HUD_CCM_BYTES];
 #define HUD_FRAME_CACHE s_hud_ccm_tail
 #endif
 
-/** @brief 单行RGB565解码scratch，CPU专用，不用于DMA。 */
-static uint16_t s_hud_row[HUD_SIZE];
-
 /** @brief HUD配置/当前帧区域与编码长度，不保留像素指针。 */
 typedef struct {
   uint16_t x;             /**< 配置HUD左上角X，px。 */
@@ -208,12 +205,14 @@ Display_HudCaptureResult_t Display_HudPresent_Capture(uint16_t x,uint16_t y,uint
 #endif
 }
 
-/** @brief 完整预检后本次调用集中写258行；不等待任务周期、不关中断。 */
-uint8_t Display_HudPresent_CommitFrame(void)
+/** @brief 完整预检后，按显示端交还的缓冲容量成批提交已解码的连续行。 */
+uint8_t Display_HudPresent_CommitFrame(uint16_t *pixels, uint32_t capacity)
 {
 #if DISPLAY_HUD_DIFF_ENABLE
-  uint16_t offset=0U,row;
-  if(s_hud_stats.state!=DISPLAY_HUD_FRAME_READY || !Display_Ssd1963_IsReady() || !HudPresent_CheckStream()) {
+  uint16_t offset=0U,row,rows=0U;
+  uint32_t rows_per_strip=capacity/HUD_SIZE;
+  if(s_hud_stats.state!=DISPLAY_HUD_FRAME_READY || !pixels || !rows_per_strip ||
+      !Display_Ssd1963_IsReady() || !HudPresent_CheckStream()) {
     if(Display_HudPresent_IsBuilding()) {
       s_hud_stats.error_frames++;HudPresent_Invalidate(DISPLAY_HUD_FRAME_ERROR);
     }
@@ -221,23 +220,27 @@ uint8_t Display_HudPresent_CommitFrame(void)
   }
   for(row=0U;row<HUD_SIZE;row++) {
     uint16_t column=0U;
-    if(!Display_Ssd1963_IsReady()) {
-      s_hud_stats.error_frames++;HudPresent_Invalidate(DISPLAY_HUD_FRAME_ERROR);return 0U;
-    }
+    uint16_t *line=pixels+(uint32_t)rows*HUD_SIZE;
     while(column<HUD_SIZE) {
       uint16_t count,color,i;
       HudPresent_Read(offset,&count,&color);offset=(uint16_t)(offset+HUD_RUN_BYTES);
-      for(i=0U;i<count;i++) { s_hud_row[column+i]=color; }
+      for(i=0U;i<count;i++) { line[column+i]=color; }
       column=(uint16_t)(column+count);
     }
-    Display_Ssd1963_FlushPixels(s_hud_present.frame_x,(uint16_t)(s_hud_present.frame_y+row),HUD_SIZE,1U,s_hud_row);
-  }
-  if(!Display_Ssd1963_IsReady()) {
-    s_hud_stats.error_frames++;HudPresent_Invalidate(DISPLAY_HUD_FRAME_ERROR);return 0U;
+    rows++;
+    if (rows==rows_per_strip || row+1U==HUD_SIZE) {
+      Display_Ssd1963_FlushPixels(s_hud_present.frame_x,
+          (uint16_t)(s_hud_present.frame_y+row+1U-rows),HUD_SIZE,rows,pixels);
+      if(!Display_Ssd1963_IsReady()) {
+        s_hud_stats.error_frames++;HudPresent_Invalidate(DISPLAY_HUD_FRAME_ERROR);return 0U;
+      }
+      rows=0U;
+    }
   }
   s_hud_stats.committed_frames++;s_hud_stats.state=DISPLAY_HUD_FRAME_COMMITTED;
   s_hud_stats.captured_rows=0U;s_hud_present.encoded_bytes=0U;return 1U;
 #else
+  (void)pixels;(void)capacity;
   return 0U;
 #endif
 }

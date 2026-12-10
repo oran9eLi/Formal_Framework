@@ -1856,8 +1856,7 @@ Px4Lite_Result_t Px4Lite_MavlinkSendLabTest(uint16_t target, uint8_t channel, ui
   Px4Lite_Result_t result;
   uint8_t source, payload_length;
   if ((target != 1U && target != 2U && target != UINT16_MAX) ||
-      (channel != 23U && channel != 26U && channel != 29U && channel != 32U) ||
-      (length != 32U && length != 64U && length != 96U && length != 128U)) { return PX4LITE_INVALID_PARAM; }
+      !Px4Lite_LoraLabChannelValid(channel) || !Px4Lite_LoraLabLengthValid(length)) { return PX4LITE_INVALID_PARAM; }
   if (!s_tx_enabled) { return PX4LITE_NOT_READY; }
   if (!Px4Lite_LoRaIsTxIdle()) { return PX4LITE_BUSY; }
 

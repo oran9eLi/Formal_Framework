@@ -26,6 +26,10 @@ static unsigned s_nav_reads, s_reference_reads, s_full_invalidations, s_inner_in
 static unsigned s_show_calls, s_hide_calls;
 static uint8_t s_have_display;
 static unsigned s_begin_frames;
+static uint32_t s_test_clock_us;
+uint32_t App_RuntimeGetUs(void) { return s_test_clock_us++; }
+/** @brief 仅姿态字段入队，任何电机状态读取均表明测试触发了错误分支。 */
+uint8_t App_IsMotorPowerInhibited(void) { assert(0); return 0U; }
 /** @brief 写屏缓存配置只接受活动姿态圆圈；测试不替代实际GRAM差分验证。 */
 void Display_HudPresent_Configure(uint8_t active,uint8_t valid,uint16_t x,uint16_t y,uint16_t width,uint16_t height)
 { assert(active==1U && valid<=1U && x==26U && y==64U && width==258U && height==258U); }
@@ -341,9 +345,27 @@ static void TestPendingWork(void)
   s_lvgl_display_ready = 0U;
 }
 
+/** @brief 稀疏的更新仅在应用有效字段时查时钟，预算用尽保留下一个待更新值。 */
+static void TestValueBudget(void)
+{
+  Reset();
+  s_value_cursor = DISPLAY_HMI_VAR_COUNT - 1U;
+  s_test_clock_us = 0U;
+  UiApplyPendingValues(0U, 10U);
+  assert(s_test_clock_us == 0U);
+  Display_LvglSetValue(DISPLAY_HMI_VAR_PITCH, 10U);
+  Display_LvglSetValue(DISPLAY_HMI_VAR_YAW, 20U);
+  UiApplyPendingValues(0U, 1U);
+  assert(s_test_clock_us == 2U && UiValuesPending());
+  assert(s_value_cursor == DISPLAY_HMI_VAR_YAW);
+  UiApplyPendingValues(2U, 1U);
+  assert(s_test_clock_us == 3U && !UiValuesPending());
+}
+
 /** @brief 独立执行全部快路径场景，无外部设备或动态分配依赖。 */
 int main(void)
 {
+  TestValueBudget();
   TestPendingWork();
   TestCadenceAndDirtyArea();
   TestBusyFrameAndLegacyValues();

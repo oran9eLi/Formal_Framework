@@ -90,11 +90,11 @@ static void CaptureFrame(uint16_t x,uint16_t y,uint16_t frame)
     Display_HudPresent_GetStats(&stats);
     assert(stats.captured_rows==row+height);
   }
-  assert(Display_HudPresent_CommitFrame()==1U);
-  assert(s_calls==before_calls+258U && s_written==before_written+258U*258U);
+  assert(Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS)==1U);
+  assert(s_calls==before_calls+17U && s_written==before_written+258U*258U);
   assert(memcmp(s_gram,s_expected,sizeof(s_gram))==0);
   assert(!Display_HudPresent_IsBuilding());
-  assert(Display_HudPresent_CommitFrame()==0U && s_calls==before_calls+258U);
+  assert(Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS)==0U && s_calls==before_calls+17U);
   Display_HudPresent_GetStats(&stats);
   assert(stats.state==DISPLAY_HUD_FRAME_COMMITTED && !stats.captured_rows);
   assert(stats.last_encoded_bytes>0U && stats.last_encoded_bytes<=24576U);
@@ -111,14 +111,14 @@ static void TestIncompleteOrderAndArguments(void)
   assert(!Display_HudPresent_BeginFrame(26U,64U,257U,258U));
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   assert(Display_HudPresent_Capture(26U,64U,258U,16U,s_input)==DISPLAY_HUD_CAPTURE_MORE);
-  assert(!Display_HudPresent_CommitFrame());
+  assert(!Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS));
   assert(!Display_HudPresent_IsBuilding() && s_calls==calls);
   Display_HudPresent_GetStats(&a);
   Display_HudPresent_AbortFrame();Display_HudPresent_AbortFrame();
   Display_HudPresent_GetStats(&b);assert(a.aborted_frames==b.aborted_frames);
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   assert(Display_HudPresent_Capture(26U,65U,258U,1U,s_input)==DISPLAY_HUD_CAPTURE_ERROR);
-  assert(!Display_HudPresent_CommitFrame() && !Display_HudPresent_IsBuilding());
+  assert(!Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS) && !Display_HudPresent_IsBuilding());
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   assert(Display_HudPresent_Capture(27U,64U,258U,1U,s_input)==DISPLAY_HUD_CAPTURE_ERROR);
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
@@ -142,7 +142,7 @@ static void TestOverflow(void)
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   assert(Display_HudPresent_Capture(26U,64U,258U,16U,s_input)==DISPLAY_HUD_CAPTURE_MORE);
   assert(Display_HudPresent_Capture(26U,80U,258U,16U,s_input)==DISPLAY_HUD_CAPTURE_ERROR);
-  assert(s_calls==calls && !Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame());
+  assert(s_calls==calls && !Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS));
   Display_HudPresent_GetStats(&b);
   assert(b.state==DISPLAY_HUD_FRAME_OVERFLOW && b.overflow_frames==a.overflow_frames+1U);
   assert(b.aborted_frames==a.aborted_frames+1U && b.last_encoded_bytes==24576U && !b.captured_rows);
@@ -158,13 +158,13 @@ static void TestIdentityAndAbort(void)
   Display_HudPresent_Configure(1U,1U,26U,64U,258U,258U);
   assert(Display_HudPresent_IsBuilding());
   Display_HudPresent_Configure(1U,0U,26U,64U,258U,258U);
-  assert(!Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame());
+  assert(!Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS));
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   Display_HudPresent_Configure(1U,0U,30U,64U,258U,258U);assert(!Display_HudPresent_IsBuilding());
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   Display_HudPresent_Configure(0U,0U,30U,64U,258U,258U);assert(!Display_HudPresent_IsBuilding());
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
-  Display_HudPresent_Reset();assert(!Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame());
+  Display_HudPresent_Reset();assert(!Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS));
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   assert(Display_HudPresent_BeginFrame(30U,64U,258U,258U));
   assert(Display_HudPresent_Capture(26U,64U,258U,1U,s_input)==DISPLAY_HUD_CAPTURE_ERROR);
@@ -180,33 +180,33 @@ static void TestReadyAndCommitFailure(void)
   s_ready=0U;assert(!Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   s_ready=1U;assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   s_ready=0U;assert(Display_HudPresent_Capture(26U,64U,258U,1U,s_input)==DISPLAY_HUD_CAPTURE_ERROR);
-  assert(!Display_HudPresent_CommitFrame() && s_calls==calls);
+  assert(!Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS) && s_calls==calls);
   s_ready=1U;assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   for(row=0U;row<258U;row++) {
     memset(s_input,0xA7,258U*2U);
     assert(Display_HudPresent_Capture(26U,(uint16_t)(64U+row),258U,1U,s_input)==
         ((row==257U)?DISPLAY_HUD_CAPTURE_READY:DISPLAY_HUD_CAPTURE_MORE));
   }
-  s_ready=0U;assert(!Display_HudPresent_CommitFrame() && s_calls==calls);
-  s_ready=1U;assert(!Display_HudPresent_CommitFrame());
+  s_ready=0U;assert(!Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS) && s_calls==calls);
+  s_ready=1U;assert(!Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS));
   assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
   for(row=0U;row<258U;row++) {
     assert(Display_HudPresent_Capture(26U,(uint16_t)(64U+row),258U,1U,s_input)==
         ((row==257U)?DISPLAY_HUD_CAPTURE_READY:DISPLAY_HUD_CAPTURE_MORE));
   }
   Display_HudPresent_GetStats(&a);s_fail_after=s_calls+7U;
-  assert(!Display_HudPresent_CommitFrame() && s_calls==calls+7U && !Display_HudPresent_IsBuilding());
+  assert(!Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS) && s_calls==calls+7U && !Display_HudPresent_IsBuilding());
   Display_HudPresent_GetStats(&b);assert(a.committed_frames==b.committed_frames && b.state==DISPLAY_HUD_FRAME_ERROR);
-  s_fail_after=0U;s_ready=1U;assert(!Display_HudPresent_CommitFrame());
+  s_fail_after=0U;s_ready=1U;assert(!Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS));
   memcpy(s_expected,s_gram,sizeof(s_gram));CheckLvglReservation();
 }
 
-/** @brief 预检抓出零长、跨行、截断与尾多余run，拒绝在任何写屏前失败。 */
+/** @brief 坏流和不足一行的解码工作区均须在写屏前拒绝。 */
 static void TestCorruptStream(void)
 {
   unsigned fault;
   uint32_t calls=s_calls;
-  for(fault=0U;fault<6U;fault++) {
+  for(fault=0U;fault<8U;fault++) {
     uint16_t row;
     assert(Display_HudPresent_BeginFrame(26U,64U,258U,258U));
     memset(s_input,0x61,258U*2U);
@@ -220,7 +220,8 @@ static void TestCorruptStream(void)
     if(fault==3U) { s_hud_present.encoded_bytes=(uint16_t)(s_hud_present.encoded_bytes+4U); }
     if(fault==4U) { s_hud_present.encoded_bytes=24580U; }
     if(fault==5U) { s_hud_present.encoded_bytes=0U; }
-    assert(!Display_HudPresent_CommitFrame() && !Display_HudPresent_IsBuilding() && s_calls==calls);
+    assert(!Display_HudPresent_CommitFrame(fault==6U ? NULL : s_input, fault==7U ? 257U : STRIP_PIXELS));
+    assert(!Display_HudPresent_IsBuilding() && s_calls==calls);
   }
   CheckLvglReservation();
 }
@@ -244,7 +245,7 @@ static void TestExactCapacity(void)
     assert(s_calls==calls);
   }
   assert(s_hud_present.encoded_bytes==24576U);
-  assert(Display_HudPresent_CommitFrame() && memcmp(s_gram,s_expected,sizeof(s_gram))==0);
+  assert(Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS) && memcmp(s_gram,s_expected,sizeof(s_gram))==0);
   CheckLvglReservation();
 }
 #endif
@@ -275,7 +276,7 @@ int main(void)
 #else
   Display_HudPresentStats_t stats;
   assert(!Display_HudPresent_BeginFrame(26U,64U,258U,258U));
-  assert(!Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame());
+  assert(!Display_HudPresent_IsBuilding() && !Display_HudPresent_CommitFrame(s_input,STRIP_PIXELS));
   assert(Display_HudPresent_Capture(26U,64U,258U,1U,s_input)==DISPLAY_HUD_CAPTURE_ERROR);
   Display_HudPresent_Configure(1U,1U,26U,64U,258U,258U);Display_HudPresent_AbortFrame();Display_HudPresent_Reset();
   memset(&stats,0xAA,sizeof(stats));Display_HudPresent_GetStats(&stats);assert(!stats.started_frames && !stats.state);

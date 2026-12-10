@@ -99,7 +99,9 @@ uint8_t LvPortDisp_FinishHudFrame(void)
   disp=lv_disp_get_default();
   if(disp && disp->inv_p!=0U) { return 0U; }
   started_us=App_RuntimeGetUs();
-  committed=(uint8_t)(disp && !s_hud_batch.failed && Display_HudPresent_CommitFrame());
+  /* 同步 flush 已归还像素，LVGL 的脏区也已排空；下一轮绘制前可独占工作区。 */
+  committed=(uint8_t)(disp && !s_hud_batch.failed && Display_HudPresent_CommitFrame(
+      (uint16_t *)s_draw_buf_1, sizeof(s_draw_buf_1)/sizeof(s_draw_buf_1[0])));
   if(!committed) { Display_HudPresent_AbortFrame(); }
   s_hud_batch.active=0U;s_disp_drv.refr_max_rows=LV_PORT_DISP_BUF_LINES;
   LvPortDisp_AccountFlush(started_us);

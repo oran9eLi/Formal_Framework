@@ -11,6 +11,8 @@
 #ifndef PX4LITE_CONFIG_H
 #define PX4LITE_CONFIG_H
 
+#include "lora_t12s_profile.h"
+
 #define PX4LITE_ENABLE_GNSS                1U
 #define PX4LITE_ENABLE_IMU                 1U
 /** @brief IMU芯片选择，0保留原MPU6050，1使用BMI088；由平台适配器隔离差异。 */
@@ -298,10 +300,16 @@
  * 不再需要为 RPi 静音调试打印。保留本宏仅为回退到 USART1 共线方案时使用。
  */
 #define PX4LITE_DEBUG_USART1_SILENT_FOR_RPI   0U
-#define PX4LITE_LORA_UART_BAUD_BPS       9600U /**< USART3 到 E22 的本地串口波特率，单位：bit/s。 */
-#define PX4LITE_LORA_AIR_RATE_BPS        9600U /**< E22 当前空中速率，单位：bit/s。 */
-#define PX4LITE_LORA_USABLE_BUDGET_BPS   3840U /**< 半双工默认单端可用发送预算，约为空中速率 40%。 */
+#if LORA_RADIO_T12S
+#define PX4LITE_LORA_UART_BAUD_BPS       LORA_T12S_UART_BAUD
+#define PX4LITE_LORA_AIR_RATE_BPS        LORA_T12S_AIR_BPS
+#else
+#define PX4LITE_LORA_UART_BAUD_BPS       9600U
+#define PX4LITE_LORA_AIR_RATE_BPS        9600U
+#endif
 #define PX4LITE_LORA_TX_DUTY_LIMIT_PCT   40U   /**< 半双工默认本机占空预算，预留对端发送和避让空间。 */
+/** 基准空速均不低于本地串口；普通教学发送按较慢的串口预算。 */
+#define PX4LITE_LORA_USABLE_BUDGET_BPS   (PX4LITE_LORA_UART_BAUD_BPS * PX4LITE_LORA_TX_DUTY_LIMIT_PCT / 100U)
 
 #define PX4LITE_MAVLINK_LINK_MODE_PRODUCT 0U
 #define PX4LITE_MAVLINK_LINK_MODE_GCS     1U
@@ -312,8 +320,6 @@
 #define PX4LITE_LORA_LAB_HEARTBEAT_MS          2000U
 #define PX4LITE_LORA_LAB_IDENTITY_MS           5000U
 #define PX4LITE_LORA_LAB_STATUS_MS             5000U
-/** 经 E22 REG0=0x64 读回验证的课堂空速，单位 bit/s；改变此值须同步驱动预设。 */
-#define PX4LITE_LORA_LAB_AIR_BPS               9600U
 /** 身份连续三次 5 s 广播缺失后不组装遥测，单位 ms。 */
 #define PX4LITE_LORA_LAB_IDENTITY_MAX_AGE_MS   15000U
 #define PX4LITE_REMOTE_DATA_STALE_MS            30000U

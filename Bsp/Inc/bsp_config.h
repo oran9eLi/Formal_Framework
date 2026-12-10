@@ -11,6 +11,7 @@
 #define BSP_CONFIG_H
 
 #include "stm32f4xx_hal.h"
+#include "lora_t12s_profile.h"
 
 /*
  * BSP 模块编译开关。关闭的外设不会由 BSP_Init() 初始化；源文件被门控后也不占用
@@ -380,11 +381,15 @@
     __HAL_RCC_GPIOF_CLK_ENABLE();                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      \
   } while (0)
 
-/* LoRa E22-400T30D：USART3，PB10(TX)/PB11(RX)，9600 8N1；M0=PF1，M1=PF2，AUX=PF0。 */
+/* 数传 USART3，PB10(TX)/PB11(RX)，9600 8N1；M0=PF1，M1=PF2，AUX=PF0。T12S M2 由板上上拉。 */
 #define BSP_LORA_ENABLE         1U
 #define BSP_LORA_UART           USART3
 #define BSP_LORA_UART_BAUD      9600U
+#if LORA_RADIO_T12S
+#define BSP_LORA_AIR_BPS        LORA_T12S_AIR_BPS
+#else
 #define BSP_LORA_AIR_BPS        9600U
+#endif
 #define BSP_LORA_UART_WORD      UART_WORDLENGTH_8B
 #define BSP_LORA_UART_STOP      UART_STOPBITS_1
 #define BSP_LORA_UART_PARITY    UART_PARITY_NONE
@@ -406,7 +411,7 @@
 #define BSP_LORA_TX_DMA_STREAM  DMA1_Stream3
 #define BSP_LORA_TX_DMA_CHANNEL DMA_CHANNEL_4
 #define BSP_LORA_TX_DMA_IRQn    DMA1_Stream3_IRQn
-#define BSP_LORA_TX_BUF_SIZE    280U
+#define BSP_LORA_TX_BUF_SIZE    LORA_RADIO_TX_CAPACITY
 #define BSP_LORA_IRQn           USART3_IRQn
 #define BSP_LORA_IRQ_PRIORITY   6U
 

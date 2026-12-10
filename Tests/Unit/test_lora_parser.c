@@ -14,6 +14,14 @@ static uint16_t input_size;
 static uint32_t mock_ms = 1000U;
 static uint8_t recover_request;
 static uint32_t recovered;
+/* 夹具模拟配置已结束的串口。解析、校验、排队与重同步均经过真实驱动。 */
+void Lora_E22_ConfigInit(uint32_t now_ms) { (void)now_ms; }
+void Lora_E22_ConfigInvalidate(void) {}
+uint8_t Lora_E22_ConfigBusy(void) { return 0U; }
+uint8_t Lora_E22_ConfigReady(void) { return 0U; }
+int32_t Lora_E22_ConfigService(uint32_t now_ms) { (void)now_ms; return 0; }
+void Lora_E22_CopyConfig(Lora_ConfigSnapshot_t *out) { memset(out, 0, sizeof(*out)); }
+uint32_t BSP_LoRa_GetTxCompleteCount(void) { return 0U; }
 uint32_t BSP_Time_GetTickMs(void) { return mock_ms; }
 int32_t BSP_LoRa_Init(void) { return 0; }
 void BSP_LoRa_SetMode(uint8_t m) { (void)m; }

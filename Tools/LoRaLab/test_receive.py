@@ -58,13 +58,13 @@ class ReceiveTest(unittest.TestCase):
     def test_sequence_holes_late_duplicate_and_wrap(self):
         stats = Stats()
         for seq in (100, 103, 101, 101):
-            stats.add(seq)
+            stats.add(seq, 32)
         self.assertEqual((stats.unique, stats.missing, stats.reordered, stats.duplicates), (3, 1, 1, 1))
-        stats.add(102)
+        stats.add(102, 32)
         self.assertEqual((stats.missing, stats.reordered, stats.ranges), (0, 2, [(100, 103)]))
         stats = Stats()
         for seq in (0xFFFFFFFE, 1, 0, 0xFFFFFFFF, 0):
-            stats.add(seq)
+            stats.add(seq, 32)
         self.assertEqual((stats.unique, stats.missing, stats.reordered, stats.duplicates), (4, 0, 2, 1))
 
     def test_grouping_and_receiver_filter(self):
@@ -86,6 +86,21 @@ class ReceiveTest(unittest.TestCase):
             self.assertEqual(main(["--file", str(path), "--receiver", "A"]), 0)
         self.assertIn("有效分组=2 非本机目标=1", output.getvalue())
         self.assertIn("实收去重=2 重复=0 序号间缺失=2", output.getvalue())
+
+    def test_length_summary_uses_crc_valid_unique_local_frames(self):
+        bad = bytearray(FRAMES[0])
+        bad[-1] ^= 1
+        output = StringIO()
+        with TemporaryDirectory() as folder, redirect_stdout(output):
+            path = Path(folder) / "rx.bin"
+            path.write_bytes(FRAMES[0] + FRAMES[0] + bad + b"".join(FRAMES[1:]))
+            self.assertEqual(main(["--file", str(path), "--receiver", "A"]), 0)
+        lines = output.getvalue().splitlines()
+        unicast = next(line for line in lines if line.startswith("汇总") and "目标=A " in line)
+        self.assertIn("实收去重=2 重复=1", unicast)
+        self.assertIn("帧长分布=32B×1、128B×1 去重帧字节=160B", unicast)
+        self.assertIn("帧长分布=96B×1 去重帧字节=96B", output.getvalue())
+        self.assertIn("非本机目标=1 CRC错误=1", lines[-1])
 
     def test_trace_rejects_files(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as stopped:
