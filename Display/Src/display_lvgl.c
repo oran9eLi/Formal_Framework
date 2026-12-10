@@ -39,6 +39,7 @@
 #define HZ_YAW_OFFSET_DEG 0.0f
 /** @brief 圆圈最多请求 25 Hz。沿用 2 ms 软预算，在途帧完成前不积压新帧。 */
 #define DISPLAY_LVGL_HUD_PERIOD_MS 40U
+#define UI_ESC_PREVIEW_PERIOD_MS 33U /**< 校准滑条数字最多约 30 次/s，滑块本身不等待。 */
 #define DISPLAY_LVGL_VALUE_TEXT_LEN 32U
 #define UI_LABEL_COUNT 48U
 #define UI_BUTTON_COUNT 16U
@@ -102,6 +103,11 @@ typedef struct {
 
 static uint8_t s_esc_cal_percent; /**< 校准页临时滑条位置，不联动普通油门。 */
 static uint8_t s_esc_cal_touched; /**< 最近已确认按在校准滑条上的手势。 */
+static uint8_t s_esc_cal_start_percent; /**< 手势取消时恢复的上一次选择。 */
+static uint8_t s_esc_cal_preview_pending;
+static uint32_t s_esc_cal_preview_due_ms;
+static lv_obj_t *s_esc_cal_preview_label;
+static char s_esc_cal_preview_text[16];
 static Px4Lite_EscCalPhase_t s_esc_cal_page_phase;
 static Px4Lite_Result_t s_esc_cal_request;
 static void UiEscCalAction(Px4Lite_EscCalAction_t action);
@@ -890,22 +896,6 @@ static void Display_LvglMotorSliderEventCb(lv_event_t *event)
   motor_index = (uint8_t)((uint16_t)id - (uint16_t)DISPLAY_HMI_VAR_MOTOR_PWM_1);
   target_id = (Display_HmiVariableId_t)((uint16_t)DISPLAY_HMI_VAR_MOTOR_TARGET_1 + motor_index);
 
-  if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL && motor_index == 0U) {
-    if (s_layout_requested || s_layout_stage != 0U || s_control_update_active) { return; }
-    if (code == LV_EVENT_PRESSED) { s_esc_cal_touched = 1U; }
-    else if (code == LV_EVENT_PRESS_LOST) { s_esc_cal_touched = 0U; }
-    else if (s_esc_cal_touched && (code == LV_EVENT_VALUE_CHANGED || code == LV_EVENT_RELEASED)) {
-      s_esc_cal_percent = Display_LvglClampPercent(lv_slider_get_value(slider));
-      s_content_pending = 1U;
-      if (code == LV_EVENT_RELEASED) {
-        s_esc_cal_touched = 0U;
-        if (s_esc_cal_page_phase == PX4LITE_ESC_CAL_HIGH && s_esc_cal_percent == 0U) { UiEscCalAction(PX4LITE_ESC_LOW); }
-      }
-    }
-    return;
-  }
-
-
   if(s_current_lvgl_page==DISPLAY_HMI_PAGE_HIDDEN && s_comm_view==UI_COMM_CONFIG && motor_index==0U) {
     if(code==LV_EVENT_VALUE_CHANGED && !s_control_update_active) {
       value=lv_slider_get_value(slider); s_comm_node=(uint8_t)value;
@@ -1682,16 +1672,80 @@ static void UiMotorHoldClick(const UiButton_t *button)
   s_content_pending = 1U;
 }
 
+/** @brief 选择百分比后直接更新滑块，不经动画或控制请求。 */
+static void UiEscCalSetPosition(uint8_t percent)
+{
+  if (s_esc_cal_percent == percent) { return; }
+  s_esc_cal_percent = percent;
+  /* 原生 slider 的 PRESSING 默认创建动画，即使样式动画时间为 0。这里直接移动滑块。 */
+  lv_slider_set_value(s_motor_pwm_bars[0], percent, LV_ANIM_OFF);
+  s_esc_cal_preview_pending = 1U;
+}
+
+/** @brief 拖动时只刷新滑块和窄幅数字；松手后才重新核对校准按钮。 */
+static void UiEscCalTouch(lv_event_code_t code, uint8_t percent)
+{
+  if (code == LV_EVENT_PRESSED) {
+    s_esc_cal_start_percent = s_esc_cal_percent;
+    s_esc_cal_touched = 1U;
+  }
+  if (!s_esc_cal_touched) { return; }
+  if (code == LV_EVENT_PRESS_LOST) { UiEscCalSetPosition(s_esc_cal_start_percent); }
+  else { UiEscCalSetPosition(percent); }
+  if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+    s_esc_cal_touched = 0U;
+    s_esc_cal_preview_due_ms = s_last_tick_ms;
+    s_content_pending = 1U;
+    if (code == LV_EVENT_RELEASED && s_esc_cal_page_phase == PX4LITE_ESC_CAL_HIGH && percent == 0U) {
+      UiEscCalAction(PX4LITE_ESC_LOW);
+    }
+  }
+}
+
+/** @brief 校准页接管触摸事件，其余复用场景仍使用原生 slider。 */
+static void UiEscCalSliderEvent(lv_event_t *event)
+{
+  lv_event_code_t code = lv_event_get_code(event);
+  lv_obj_t *slider;
+  lv_indev_t *indev;
+  lv_point_t touch;
+  lv_area_t track;
+  int32_t width, offset;
+  if (s_current_lvgl_page != DISPLAY_HMI_PAGE_ESC_CAL) { return; }
+  if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) { return; }
+  lv_event_stop_processing(event);
+  if (code == LV_EVENT_PRESS_LOST) { UiEscCalTouch(code, 0U); return; }
+  slider = lv_event_get_target(event);
+  if (s_layout_requested || s_layout_stage != 0U || lv_obj_has_state(slider, LV_STATE_DISABLED)) { return; }
+  indev = lv_indev_get_act();
+  if (indev == 0 || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) { return; }
+  lv_indev_get_point(indev, &touch);
+  lv_obj_get_coords(slider, &track);
+  width = track.x2 - track.x1;
+  if (width <= 0) { return; }
+  offset = LV_CLAMP(0, touch.x - track.x1, width);
+  UiEscCalTouch(code, (uint8_t)((offset * 100 + width / 2) / width));
+}
+
+/** @brief 数字独立限频，松手或命令改变位置时立即跟上。 */
+static void UiEscCalPreview(uint32_t now_ms)
+{
+  if (!s_esc_cal_preview_pending || (int32_t)(now_ms - s_esc_cal_preview_due_ms) < 0) { return; }
+  s_esc_cal_preview_pending = 0U;
+  s_esc_cal_preview_due_ms = now_ms + UI_ESC_PREVIEW_PERIOD_MS;
+  (void)UiFormat(s_esc_cal_preview_text, sizeof(s_esc_cal_preview_text), "Select %u%%", (unsigned)s_esc_cal_percent);
+  UiText(s_esc_cal_preview_label, s_esc_cal_preview_text);
+}
+
 /** @brief 校准滑条只选择位置，高端还需显式确认。 */
 static void UiEscCalAction(Px4Lite_EscCalAction_t action)
 {
-  if (action == PX4LITE_ESC_HIGH && s_esc_cal_percent != 100U) { return; }
+  if (action == PX4LITE_ESC_HIGH && (s_esc_cal_touched || s_esc_cal_percent != 100U)) { return; }
   s_esc_cal_request = App_RequestEscCalibration(action);
   if (s_esc_cal_request == PX4LITE_OK && action != PX4LITE_ESC_HIGH) {
-    s_esc_cal_percent = 0U;
-    s_control_update_active = 1U;
-    lv_slider_set_value(s_motor_pwm_bars[0], 0, LV_ANIM_OFF);
-    s_control_update_active = 0U;
+    s_esc_cal_touched = 0U;
+    UiEscCalSetPosition(0U);
+    s_esc_cal_preview_due_ms = s_last_tick_ms;
   }
   s_content_pending = 1U;
 }
@@ -2163,6 +2217,7 @@ static void Display_LvglInitWorkspace(void)
     lv_obj_add_event_cb(s_motor_pwm_bars[i], Display_LvglMotorSliderEventCb, LV_EVENT_ALL,
                        (void *)(uintptr_t)(DISPLAY_HMI_VAR_MOTOR_PWM_1 + i));
   }
+  lv_obj_add_event_cb(s_motor_pwm_bars[0], UiEscCalSliderEvent, LV_EVENT_ALL | LV_EVENT_PREPROCESS, 0);
   s_attitude_obj = lv_obj_create(s_screen);
   lv_obj_remove_style_all(s_attitude_obj);
   lv_obj_add_style(s_attitude_obj, &s_base_style, 0);
@@ -3203,10 +3258,8 @@ static void Display_LvglUpdateEscCalibration(void)
   if (result != PX4LITE_OK) { memset(&st, 0, sizeof(st)); }
   if (st.phase == PX4LITE_ESC_CAL_ABORTED && s_esc_cal_page_phase != st.phase) {
     s_esc_cal_touched = 0U;
-    s_esc_cal_percent = 0U;
-    s_control_update_active = 1U;
-    lv_slider_set_value(s_motor_pwm_bars[0], 0, LV_ANIM_OFF);
-    s_control_update_active = 0U;
+    UiEscCalSetPosition(0U);
+    s_esc_cal_preview_due_ms = s_last_tick_ms;
   }
   s_esc_cal_page_phase = st.phase;
   ready = (uint8_t)(result == PX4LITE_OK && !st.signal_stopped && (st.phase == PX4LITE_ESC_CAL_IDLE ||
@@ -3215,7 +3268,7 @@ static void Display_LvglUpdateEscCalibration(void)
   for (i = 0U; i < s_button_used; i++) {
     UiButton_t *b = &s_buttons[i];
     if (b->action != UI_ACTION_ESC_CAL) { continue; }
-    if ((b->argument == PX4LITE_ESC_HIGH && !(ready && s_esc_cal_percent == 100U)) ||
+    if ((b->argument == PX4LITE_ESC_HIGH && !(ready && !s_esc_cal_touched && s_esc_cal_percent == 100U)) ||
         (b->argument == PX4LITE_ESC_LOW && st.phase != PX4LITE_ESC_CAL_HIGH) ||
         (b->argument == PX4LITE_ESC_FINISH && !finish)) { lv_obj_add_state(b->obj, LV_STATE_DISABLED); }
     else { lv_obj_clear_state(b->obj, LV_STATE_DISABLED); }
@@ -3228,8 +3281,8 @@ static void Display_LvglUpdateEscCalibration(void)
     (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "%s / Motor battery: %s",
       phase_names[st.phase], st.power_off ? "Off confirmed" : "Off not confirmed");
     UiText(s_page_info, s_page_info_text);
-    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "PWM Min %u us    PWM Max %u us    Select %u%%",
-      (unsigned)st.min_us, (unsigned)st.max_us, (unsigned)s_esc_cal_percent);
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "PWM Min %u us    PWM Max %u us",
+      (unsigned)st.min_us, (unsigned)st.max_us);
     if (st.signal_stopped) { (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "PWM off on Motors 1-4"); }
     else if (st.output_us != 0U) {
       (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Sent to Motors 1-4: %u us", (unsigned)st.output_us);
@@ -3257,6 +3310,7 @@ static void Display_LvglUpdateEscCalibration(void)
     }
   }
   UiRowsFinish(4U, "");
+  UiEscCalPreview(s_last_tick_ms);
 }
 
 /** @brief 复用已有滑条对象及固定按钮池，急停始终有本页入口。 */
@@ -3268,12 +3322,15 @@ static void Display_LvglLayoutEscCalibration(void)
   for (i = 0U; i < 4U; i++) {
     s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(111 + i*32), 750, &lv_font_montserrat_16, UI_COLOR_TEXT);
   }
+  s_esc_cal_preview_label = UiLabel("", 619, 247, 151, &lv_font_montserrat_16, UI_COLOR_TEXT);
+  s_esc_cal_preview_pending = 1U;
+  s_esc_cal_preview_due_ms = s_last_tick_ms;
   s_control_update_active = 1U;
   lv_slider_set_range(s_motor_pwm_bars[0], 0, 100);
   lv_slider_set_value(s_motor_pwm_bars[0], s_esc_cal_percent, LV_ANIM_OFF);
   s_control_update_active = 0U;
   lv_obj_set_pos(s_motor_pwm_bars[0], 26, 246);
-  lv_obj_set_size(s_motor_pwm_bars[0], 746, 24);
+  lv_obj_set_size(s_motor_pwm_bars[0], 548, 24);
   lv_obj_clear_flag(s_motor_pwm_bars[0], LV_OBJ_FLAG_HIDDEN);
   (void)UiButton("Send High", 24, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH, 0x214C36);
   (void)UiButton("Set Low", 176, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW, 0x214C36);
@@ -4462,6 +4519,7 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateSerial();s_secondary_due_ms=now_ms+200U; }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL &&
              (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateEscCalibration(); }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL) { UiEscCalPreview(now_ms); }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ATTITUDE_SIM && (s_content_pending ||
              s_sim_rendered_status != App_AttitudeSimResult()->status ||
              (s_sim_rendered_status == APP_SIM_RUNNING && (int32_t)(now_ms-s_secondary_due_ms)>=0))) {
