@@ -23,6 +23,7 @@ static Px4Lite_RemoteNodeStatus_t s_framework_peer;
 static Px4Lite_ModuleStatus_t s_framework_status;
 static Px4Lite_SensorGnss_t s_framework_gnss;
 static Px4Lite_SensorImu_t s_framework_imu;
+static Px4Lite_MotorOutputs_t s_framework_motor;
 static Px4Lite_AttitudeStatus_t s_bias_status;
 static unsigned s_bias_calls;
 static Px4Lite_AttitudeAction_t s_last_bias_action;
@@ -88,7 +89,7 @@ Px4Lite_Result_t Px4Lite_CopyImuRecord(uint8_t index, Px4Lite_ImuLabFrame_t *out
   return PX4LITE_OK;
 }
 Px4Lite_Result_t Px4Lite_CopyMotor(Px4Lite_MotorOutputs_t *out)
-{ memset(out, 0, sizeof(*out)); return PX4LITE_NOT_READY; }
+{ *out = s_framework_motor; return out->header.valid ? PX4LITE_OK : PX4LITE_NOT_READY; }
 Px4Lite_Result_t Px4Lite_CopyAttitudeStatus(Px4Lite_AttitudeStatus_t *out)
 { *out = s_bias_status; return PX4LITE_OK; }
 /** @brief 只记录由显示层准入的动作，不替估计器提交操作或提前切换模式。 */
@@ -1354,6 +1355,62 @@ static void TestBiasMode(void)
   assert(s_bias_calls == 4U);
 }
 
+/** @brief 覆盖电机详情的真实入口和一帧锁存，以及仿真设置、完成保留和清空。 */
+static void TestMotorAttitudeTools(void)
+{
+  UiButton_t *hold;
+  unsigned int i;
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_MOTOR) == DISPLAY_OK);
+  CompleteLayout();
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_DETAILS) == DISPLAY_OK);
+  memset(&s_framework_motor, 0, sizeof(s_framework_motor));
+  s_framework_motor.header.valid = 1U;
+  s_framework_motor.header.sequence = 42U;
+  s_framework_motor.header.sample_time_ms = s_last_tick_ms;
+  s_framework_motor.control_mode = 1U;
+  s_framework_motor.attitude.valid = 1U;
+  s_framework_motor.attitude.assist_applied = 1U;
+  s_framework_motor.attitude.angle_cdeg[0] = 250;
+  s_framework_motor.pulse_us[0] = 1408U;
+  CompleteLayout();
+  AssertLabelContains(s_row_labels[5], "Roll +2.50");
+  AssertLabelContains(s_row_labels[1], "PWM 1408us");
+  assert(RadioButton(UI_ACTION_ESTOP, 0U) != NULL);
+  assert(RadioButton(UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ATTITUDE_SIM) != NULL);
+  hold = RadioButton(UI_ACTION_MOTOR_HOLD, 0U);
+  UiMotorHoldClick(hold);
+  s_framework_motor.attitude.angle_cdeg[0] = -400;
+  s_framework_motor.pulse_us[0] = 1388U;
+  Display_LvglUpdateDetails();
+  AssertLabelContains(s_row_labels[0], "HELD #42");
+  AssertLabelContains(s_row_labels[5], "Roll +2.50");
+  AssertLabelContains(s_row_labels[1], "PWM 1408us");
+  UiMotorHoldClick(hold);
+  Display_LvglUpdateDetails();
+  AssertLabelContains(s_row_labels[5], "Roll -4.00");
+  AssertLabelContains(s_row_labels[1], "PWM 1388us");
+
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_ATTITUDE_SIM) == DISPLAY_OK);
+  CompleteLayout();
+  AssertLabelContains(RadioButton(UI_ACTION_ATTITUDE_SIM, UI_SIM_CONTROLLER)->label, "Control PD");
+  UiAttitudeSimClick(RadioButton(UI_ACTION_ATTITUDE_SIM, UI_SIM_DISTURBANCE));
+  UiAttitudeSimClick(RadioButton(UI_ACTION_ATTITUDE_SIM, UI_SIM_START));
+  Display_LvglUpdateAttitudeSim();
+  AssertLabelContains(s_page_info, "Running");
+  assert(RadioButton(UI_ACTION_ATTITUDE_SIM, UI_SIM_LIMIT)->obj->state & LV_STATE_DISABLED);
+  for (i = 0U; i < 400U; i++) { App_StepAttitudeSim(); }
+  Display_LvglUpdateAttitudeSim();
+  AssertLabelContains(s_page_info, "Done");
+  AssertLabelContains(s_row_labels[0], "PD / Pulse / limit 30%");
+  UiAttitudeSimClick(RadioButton(UI_ACTION_ATTITUDE_SIM, UI_SIM_LIMIT));
+  Display_LvglUpdateAttitudeSim();
+  AssertLabelContains(RadioButton(UI_ACTION_ATTITUDE_SIM, UI_SIM_LIMIT)->label, "Limit 60%");
+  AssertLabelContains(s_row_labels[0], "limit 30%");
+  UiAttitudeSimClick(RadioButton(UI_ACTION_ATTITUDE_SIM, UI_SIM_RESET));
+  Display_LvglUpdateAttitudeSim();
+  AssertLabelContains(s_row_labels[0], "Choose settings");
+}
+
 int main(void)
 {
   TestRoutes();
@@ -1374,6 +1431,7 @@ int main(void)
   TestImuTools();
   TestImuRecords();
   TestBiasMode();
+  TestMotorAttitudeTools();
   puts("module pages: five routes, reopen, navigation, readings, alarms, LoRa Lab settings, verification, isolation and controls PASS");
   return 0;
 }

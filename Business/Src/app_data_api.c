@@ -455,6 +455,7 @@ Px4Lite_Result_t App_CopyMotor(App_MotorSnapshot_t *out, uint32_t now_ms)
   out->operation_state = source.operation_state;
   out->control_mode_valid = 1U;
   out->operation_state_valid = 1U;
+  out->attitude = source.attitude;
   for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) {
     out->duty_percent[i] = source.duty_percent[i];
     out->pulse_us[i]     = source.pulse_us[i];

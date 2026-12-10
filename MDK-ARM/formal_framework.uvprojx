@@ -590,6 +590,11 @@
               <FilePath>..\Business\Src\app_experiment.c</FilePath>
             </File>
             <File>
+              <FileName>app_attitude_sim.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Business\Src\app_attitude_sim.c</FilePath>
+            </File>
+            <File>
               <FileName>business_event_bus.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Business\Src\business_event_bus.c</FilePath>

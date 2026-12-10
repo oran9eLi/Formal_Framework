@@ -90,13 +90,13 @@ static uint8_t s_button_stable[PX4LITE_BUTTON_COUNT];
 static uint8_t s_button_last_raw[PX4LITE_BUTTON_COUNT];
 static uint8_t s_button_count[PX4LITE_BUTTON_COUNT];
 /*
- * X 机架通道约定：1=前左、2=前右、3=后左、4=后右。
+ * X 机架通道约定：1=前右、2=后左、3=前左、4=后右。
  * 正 roll 表示右侧下沉，正 pitch 表示抬头，正 yaw 按 NED 约定为俯视顺时针。
- * 俯视旋转方向约定为 1/4 顺时针、2/3 逆时针，但物理转向由电调配置或电机相线决定。
+ * 按原机位的俯视旋向重排为 1/2 逆时针、3/4 顺时针；交付前需核对实物旋向。
  */
-static const int8_t s_attitude_roll_mix[PX4LITE_MOTOR_COUNT]  = {1, -1, 1, -1};
-static const int8_t s_attitude_pitch_mix[PX4LITE_MOTOR_COUNT] = {-1, -1, 1, 1};
-static const int8_t s_attitude_yaw_mix[PX4LITE_MOTOR_COUNT]   = {-1, 1, 1, -1};
+static const int8_t s_attitude_roll_mix[PX4LITE_MOTOR_COUNT]  = {-1, 1, 1, -1};
+static const int8_t s_attitude_pitch_mix[PX4LITE_MOTOR_COUNT] = {-1, 1, -1, 1};
+static const int8_t s_attitude_yaw_mix[PX4LITE_MOTOR_COUNT]   = {1, 1, -1, -1};
 
 /** @brief 日志辅助状态仅由已串行化的控制路径访问。 */
 static uint8_t s_auto_logged_start;
@@ -441,7 +441,7 @@ static void Px4Lite_ControlRefreshAttitudeCache(uint32_t now_ms)
 /**
  * @brief 在全部安全前提满足时把 roll/pitch/yaw 修正叠加到四路基础油门。
  */
-static void Px4Lite_ControlApplyAttitudeAssist(uint32_t now_ms, int32_t duty_percent_x100[PX4LITE_MOTOR_COUNT])
+static uint8_t Px4Lite_ControlApplyAttitudeAssist(uint32_t now_ms, int32_t duty_percent_x100[PX4LITE_MOTOR_COUNT])
 {
   Px4Lite_VehicleNavigation_t navigation;
   int32_t roll_correction;
@@ -457,15 +457,15 @@ static void Px4Lite_ControlApplyAttitudeAssist(uint32_t now_ms, int32_t duty_per
   uint8_t has_active_output = 0U;
   uint8_t i;
 
-  if (s_control_mode != PX4LITE_CONTROL_MODE_ATTITUDE_ASSIST) { return; }
+  if (s_control_mode != PX4LITE_CONTROL_MODE_ATTITUDE_ASSIST) { return 0U; }
   for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) {
     if (duty_percent_x100[i] >= ((int32_t)PX4LITE_CONTROL_ATTITUDE_MIN_BASE_PERCENT *
                                  PX4LITE_CONTROL_PERCENT_X100_SCALE)) {
       has_active_output = 1U;
     }
   }
-  if (has_active_output == 0U) { return; }
-  if (Px4Lite_ControlCopyFreshAttitude(&navigation, now_ms) == 0U) { return; }
+  if (has_active_output == 0U) { return 0U; }
+  if (Px4Lite_ControlCopyFreshAttitude(&navigation, now_ms) == 0U) { return 0U; }
 
   measured_roll_deg100 = Px4Lite_ControlClampI32(navigation.roll_deg100, -18000, 18000);
   measured_pitch_deg100 = Px4Lite_ControlClampI32(navigation.pitch_deg100, -9000, 9000);
@@ -491,6 +491,7 @@ static void Px4Lite_ControlApplyAttitudeAssist(uint32_t now_ms, int32_t duty_per
             ((int32_t)s_attitude_yaw_mix[i] * yaw_correction);
     duty_percent_x100[i] = Px4Lite_ControlClampI32(mixed, 0, PX4LITE_CONTROL_PERCENT_X100_MAX);
   }
+  return 1U;
 }
 
 /**
@@ -823,12 +824,14 @@ static uint8_t Px4Lite_ControlPressEdge(Px4Lite_ButtonId_t button)
  * @param[in] base_percent 修正前的基础油门，供滑块跟随，避免修正量被回灌成新目标。
  * @param[in] pulse_us     最终写入 PWM 的高电平脉宽。
  * @param[in] run_state    1 表示 ESC 已解锁且允许输出。
+ * @param[in] assist_applied 1 表示发布的四路输出经过姿态混控。
  */
 static void Px4Lite_ControlPublish(uint32_t now_ms,
                                    const uint8_t duty_percent[PX4LITE_MOTOR_COUNT],
                                    const uint8_t base_percent[PX4LITE_MOTOR_COUNT],
                                    const uint16_t pulse_us[PX4LITE_MOTOR_COUNT],
-                                   uint8_t run_state)
+                                   uint8_t run_state,
+                                   uint8_t assist_applied)
 {
   Px4Lite_MotorOutputs_t outputs;
   uint8_t i;
@@ -844,6 +847,17 @@ static void Px4Lite_ControlPublish(uint32_t now_ms,
   outputs.run_state                = run_state;
   outputs.speed_level              = max_throttle;
   outputs.control_mode             = (uint8_t)s_control_mode;
+  if (s_last_attitude_valid != 0U &&
+      Px4Lite_IsFresh(&s_last_attitude_navigation.header, now_ms, PX4LITE_IMU_MAX_AGE_MS) != 0U) {
+    outputs.attitude.angle_cdeg[0] = s_last_attitude_navigation.roll_deg100;
+    outputs.attitude.angle_cdeg[1] = s_last_attitude_navigation.pitch_deg100;
+    outputs.attitude.angle_cdeg[2] = s_last_attitude_navigation.yaw_deg100;
+    outputs.attitude.rate_cdeg_s[0] = s_last_attitude_navigation.roll_rate_dps100;
+    outputs.attitude.rate_cdeg_s[1] = s_last_attitude_navigation.pitch_rate_dps100;
+    outputs.attitude.rate_cdeg_s[2] = s_last_attitude_navigation.yaw_rate_dps100;
+    outputs.attitude.valid = 1U;
+    outputs.attitude.assist_applied = assist_applied;
+  }
   if (s_manual_locked != 0U) {
     outputs.operation_state = (uint8_t)PX4LITE_MOTOR_OP_LOCKED;
   } else if (s_power_inhibited != 0U) {
@@ -945,7 +959,7 @@ static void Px4Lite_ControlPublishMinimum(uint32_t now_ms)
   uint16_t pulse[PX4LITE_MOTOR_COUNT];
   uint8_t i;
   for (i = 0U; i < PX4LITE_MOTOR_COUNT; ++i) { pulse[i] = PX4LITE_CONTROL_ESC_MIN_PULSE_US; }
-  Px4Lite_ControlPublish(now_ms, zero, zero, pulse, 0U);
+  Px4Lite_ControlPublish(now_ms, zero, zero, pulse, 0U, 0U);
 }
 
 /**
@@ -1562,6 +1576,7 @@ uint8_t Px4Lite_ControlCnsArmed(void)
 /** @brief 无阻塞地完成一次目标消费和输出；由外层保持任务之间的状态一致性。 */
 static void Px4Lite_ControlRunCycle(uint32_t now_ms)
 {
+  uint8_t assist_applied = 0U;
   uint16_t pulse_us[PX4LITE_MOTOR_COUNT];
   uint8_t duty_percent[PX4LITE_MOTOR_COUNT];
   uint8_t base_percent[PX4LITE_MOTOR_COUNT];
@@ -1613,7 +1628,7 @@ static void Px4Lite_ControlRunCycle(uint32_t now_ms)
        base_percent，页面可同时解释“目标已接受”和“ESC 尚未输出”。 */
     Px4Lite_ControlCopyTargetPercent(base_percent);
     /* 本轮最小 PWM 写入失败时保留最后一次已确认快照，不能把撤收请求当成停机事实。 */
-    if (result == PX4LITE_OK) { Px4Lite_ControlPublish(now_ms, duty_percent, base_percent, pulse_us, 0U); }
+    if (result == PX4LITE_OK) { Px4Lite_ControlPublish(now_ms, duty_percent, base_percent, pulse_us, 0U, 0U); }
     Px4Lite_SetExternalModuleState(PX4LITE_MODULE_CONTROL,
       (result != PX4LITE_OK || s_estop_latched) ? PX4LITE_STATE_DEGRADED :
         (s_manual_locked ? PX4LITE_STATE_ONLINE : PX4LITE_STATE_STARTING),
@@ -1645,7 +1660,9 @@ static void Px4Lite_ControlRunCycle(uint32_t now_ms)
     base_percent[i]      = duty_percent[i];
     duty_percent_x100[i] = (int32_t)duty_percent[i] * PX4LITE_CONTROL_PERCENT_X100_SCALE;
   }
-  if ((s_estop_latched == 0U) && (s_power_inhibited == 0U) && !s_cns_exact_hold) { Px4Lite_ControlApplyAttitudeAssist(now_ms, duty_percent_x100); }
+  if ((s_estop_latched == 0U) && (s_power_inhibited == 0U) && !s_cns_exact_hold) {
+    assist_applied = Px4Lite_ControlApplyAttitudeAssist(now_ms, duty_percent_x100);
+  }
   for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) {
     if ((s_target_is_pulse[i] != 0U) &&
         ((s_control_mode == PX4LITE_CONTROL_MODE_DIRECT) || s_cns_exact_hold) &&
@@ -1665,6 +1682,7 @@ static void Px4Lite_ControlRunCycle(uint32_t now_ms)
       pulse_us[i] = s_cns.held_pulse_us[i];
       duty_percent[i] = Px4Lite_ControlPulseToThrottlePercent(pulse_us[i]);
     }
+    assist_applied = 0U;
   }
 
   result = Px4Lite_ControlWriteAll(pulse_us);
@@ -1698,7 +1716,8 @@ static void Px4Lite_ControlRunCycle(uint32_t now_ms)
   }
   if (output_confirmed != 0U) {
     Px4Lite_ControlPublish(now_ms, duty_percent, base_percent, pulse_us,
-      ((result == PX4LITE_OK) && (s_estop_latched == 0U) && (s_power_inhibited == 0U) && (s_manual_locked == 0U)) ? 1U : 0U);
+      ((result == PX4LITE_OK) && (s_estop_latched == 0U) && (s_power_inhibited == 0U) && (s_manual_locked == 0U)) ? 1U : 0U,
+      (result == PX4LITE_OK) ? assist_applied : 0U);
   }
   Px4Lite_SetExternalModuleState(PX4LITE_MODULE_CONTROL, ((result == PX4LITE_OK) && (s_estop_latched == 0U)) ? PX4LITE_STATE_ONLINE : PX4LITE_STATE_DEGRADED, (result == PX4LITE_OK) ? PX4LITE_FAULT_NONE : PX4LITE_FAULT_SYSTEM_SELF_CHECK, now_ms);
 }

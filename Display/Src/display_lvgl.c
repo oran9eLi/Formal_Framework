@@ -14,6 +14,7 @@
 #include "display_hud_present.h"
 #include "display_hud_masks.h"
 #include "app_data_api.h"
+#include "app_attitude_sim.h"
 #include "app_display_model.h"
 #include "display_lvgl_font_zh.h"
 #include "display_lvgl_numeric_font.h"
@@ -88,7 +89,7 @@ typedef enum {
   UI_ACTION_OBSERVE_RUN, UI_ACTION_OBSERVE_FREEZE, UI_ACTION_OBSERVE_REF, UI_ACTION_RECORD_RUN, UI_ACTION_RECORD_INTERVAL,
   UI_ACTION_MOTOR_LOCK,
   UI_ACTION_MODULE_OPEN, UI_ACTION_RADIO_VIEW, UI_ACTION_RADIO_SETTING, UI_ACTION_RADIO_COMMAND,
-  UI_ACTION_IMU_VIEW, UI_ACTION_IMU_TOOL
+  UI_ACTION_IMU_VIEW, UI_ACTION_IMU_TOOL, UI_ACTION_MOTOR_HOLD, UI_ACTION_ATTITUDE_SIM
 } UiAction_t;
 /** @brief 固定按钮描述；参数仅由显示任务修改。 */
 typedef struct {
@@ -97,6 +98,18 @@ typedef struct {
   UiAction_t action; /**< 当前页面动作。 */
   uint16_t argument; /**< 页面、动作或节点编号。 */
 } UiButton_t;
+
+/** @brief 仿真设置与运行结果分离，换选项后仍能查看上次结果。 */
+static App_AttitudeSimConfig_t s_sim_config = {APP_SIM_PD, APP_SIM_CALM, 30U, 0};
+static const char *const s_sim_controllers[] = {"P", "PD", "PID"};
+static const char *const s_sim_disturbances[] = {"None", "Pulse", "Steady"};
+static const uint8_t s_sim_limits[] = {3U, 8U, 15U, 30U, 60U};
+static const int8_t s_sim_biases[] = {0, 1, 3, 5, -5, -3, -1};
+static char s_sim_option_text[4][32];
+static App_SimStatus_t s_sim_rendered_status;
+static App_MotorSnapshot_t s_motor_hold;
+static uint8_t s_motor_held;
+enum { UI_SIM_CONTROLLER, UI_SIM_DISTURBANCE, UI_SIM_LIMIT, UI_SIM_BIAS, UI_SIM_START, UI_SIM_RESET };
 /** @brief 自检网格绑定实际模块状态，电机不推断机械健康。 */
 typedef struct {
   Px4Lite_ModuleId_t id; /**< 模块编号。 */
@@ -1602,6 +1615,51 @@ static void UiRequestPage(Display_HmiPage_t page)
   s_page_change_requested = 1U;
 }
 
+/** @brief 设置键独立循环，运行开始后本轮设置锁定。 */
+static void UiAttitudeSimClick(const UiButton_t *button)
+{
+  unsigned int i;
+  if (button->argument == UI_SIM_RESET) { App_ResetAttitudeSim(); }
+  else if (App_AttitudeSimResult()->status != APP_SIM_RUNNING) {
+    switch (button->argument) {
+      case UI_SIM_CONTROLLER:
+        s_sim_config.controller = (App_SimController_t)((s_sim_config.controller + 1U) % APP_SIM_CONTROLLER_COUNT);
+        break;
+      case UI_SIM_DISTURBANCE:
+        s_sim_config.disturbance = (App_SimDisturbance_t)((s_sim_config.disturbance + 1U) % APP_SIM_DISTURBANCE_COUNT);
+        break;
+      case UI_SIM_LIMIT:
+        for (i = 0U; i < sizeof(s_sim_limits) / sizeof(s_sim_limits[0]); i++) {
+          if (s_sim_config.limit_percent == s_sim_limits[i]) {
+            s_sim_config.limit_percent = s_sim_limits[(i+1U) % (sizeof(s_sim_limits) / sizeof(s_sim_limits[0]))];
+            break;
+          }
+        }
+        break;
+      case UI_SIM_BIAS:
+        for (i = 0U; i < sizeof(s_sim_biases) / sizeof(s_sim_biases[0]); i++) {
+          if (s_sim_config.bias_deg == s_sim_biases[i]) {
+            s_sim_config.bias_deg = s_sim_biases[(i+1U) % (sizeof(s_sim_biases) / sizeof(s_sim_biases[0]))];
+            break;
+          }
+        }
+        break;
+      case UI_SIM_START: (void)App_StartAttitudeSim(&s_sim_config); break;
+      default: break;
+    }
+  }
+  s_content_pending = 1U;
+}
+
+/** @brief 只锁存显示用的同帧快照，不发出油门或模式命令。 */
+static void UiMotorHoldClick(const UiButton_t *button)
+{
+  if (s_motor_held != 0U) { s_motor_held = 0U; }
+  else if (App_CopyMotor(&s_motor_hold, s_last_tick_ms) == PX4LITE_OK) { s_motor_held = 1U; }
+  UiText(button->label, s_motor_held != 0U ? "Live" : "Hold");
+  s_content_pending = 1U;
+}
+
 /** @brief 清空跨停采再启动的显示缓存，等待后续正常快照刷新。 */
 static void UiInvalidateExperimentValues(uint32_t changed)
 {
@@ -1751,8 +1809,16 @@ static void UiButtonEvent(lv_event_t *event)
   switch (button->action) {
     case UI_ACTION_IMU_VIEW: case UI_ACTION_IMU_TOOL:
       UiImuClick(button); break;
+    case UI_ACTION_ATTITUDE_SIM:
+      UiAttitudeSimClick(button); break;
+    case UI_ACTION_MOTOR_HOLD:
+      UiMotorHoldClick(button); break;
     case UI_ACTION_PAGE:
     case UI_ACTION_BACK:
+      if (button->action == UI_ACTION_BACK && s_current_lvgl_page == DISPLAY_HMI_PAGE_ATTITUDE_SIM) {
+        UiRequestPage(DISPLAY_HMI_PAGE_DETAILS);
+        break;
+      }
       if (button->action == UI_ACTION_BACK && s_imu_view != UI_IMU_CLOSED) {
         s_imu_view = UiImuParent();
         s_layout_requested = 1U;
@@ -1810,12 +1876,14 @@ static void UiButtonEvent(lv_event_t *event)
       s_layout_requested=1U; break;
     case UI_ACTION_LAB_COMMAND: UiLabRequest((Px4Lite_LabOperation_t)button->argument); s_content_pending = 1U; break;
     case UI_ACTION_DETAILS_NEXT:
+      s_motor_held = 0U;
       s_details_kind = (uint8_t)((s_details_kind + 1U) % UI_DETAILS_COUNT);
       s_layout_requested = 1U; break;
     case UI_ACTION_MOTOR_CHANNEL:
       s_motor_selected = (uint8_t)((s_motor_selected + 1U) % 4U); s_content_pending = 1U; break;
     case UI_ACTION_MOTOR_STEP:
       if (!UiMotorInputReady()) { break; }
+      if (s_motor_held != 0U) { s_motor_held = 0U; s_layout_requested = 1U; }
       UiControlFeedback(UiMotorStepRequest(s_motor_selected, button->argument));
       s_content_pending = 1U;
       break;
@@ -2117,6 +2185,7 @@ static void Display_LvglLayoutChrome(void)
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_NMEA) { title = "GNSS Frames"; }
 #endif
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL) { title = "Serial"; }
+  else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ATTITUDE_SIM) { title = "Attitude Sim"; }
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_OBSERVE) { title = "Observe"; }
 #endif
@@ -2868,6 +2937,8 @@ static void Display_LvglLayoutDetails(void)
   }
   for (i = 0U; i < 6U; i++) { s_row_labels[i] = UiLabel("", 26, (lv_coord_t)(113 + i * 31), 748, &lv_font_montserrat_14, UI_COLOR_TEXT); }
   if (s_details_kind == UI_DETAILS_MOTOR) {
+    (void)UiButton("Attitude Sim >", 292, 67, 158, 38, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ATTITUDE_SIM, 0x173749);
+    (void)UiButton(s_motor_held != 0U ? "Live" : "Hold", 467, 67, 160, 38, UI_ACTION_MOTOR_HOLD, 0, 0x214C36);
     (void)UiButton("Next motor", 24, 293, 150, 33, UI_ACTION_MOTOR_CHANNEL, 0, 0x173749);
     (void)UiButton("-1%", 190, 293, 110, 33, UI_ACTION_MOTOR_STEP, 0, 0x173749);
     (void)UiButton("+1%", 316, 293, 110, 33, UI_ACTION_MOTOR_STEP, 1, 0x173749);
@@ -2980,13 +3051,100 @@ static void Display_LvglUpdateDetails(void)
     Display_LvglFormatSupplyDetails(&data.env, now);
     (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "Input supply");
   } else {
-    if (App_CopyMotor(&data.motor, now) == PX4LITE_OK) {
-      (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "Selected motor %u / %s / state %u", (unsigned int)s_motor_selected+1U, data.motor.control_mode ? "Assist" : "Direct", (unsigned int)data.motor.operation_state);
+    Px4Lite_Result_t result = PX4LITE_OK;
+    if (s_motor_held != 0U) { data.motor = s_motor_hold; }
+    else { result = App_CopyMotor(&data.motor, now); }
+    if (result == PX4LITE_OK) {
+      const Px4Lite_MotorAttitude_t *a = &data.motor.attitude;
+      (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "%s #%lu / %s%s / Motor %u selected / state %u",
+        s_motor_held ? "HELD" : "Live", (unsigned long)data.motor.header.sequence,
+        data.motor.control_mode ? "Assist" : "Direct",
+        data.motor.control_mode && !a->assist_applied ? " (inactive)" : "",
+        (unsigned int)s_motor_selected+1U, (unsigned int)data.motor.operation_state);
       for (i = 0U; i < 4U; i++) { (void)UiFormat(s_row_text[1U+i], UI_ROW_TEXT_LEN, "Motor %u / Target %u%% / Output %u%% / PWM %uus", (unsigned int)i+1U, (unsigned int)data.motor.base_percent[i], (unsigned int)data.motor.duty_percent[i], (unsigned int)data.motor.pulse_us[i]); }
-      (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "Command age %lums / %s", (unsigned long)(now-data.motor.header.sample_time_ms), s_control_feedback);
-    }
+      if (a->valid) {
+        (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "deg / deg/s:  Roll %+.2f / %+.2f   Pitch %+.2f / %+.2f   Yaw %+.2f / %+.2f",
+          a->angle_cdeg[0]/100.0, a->rate_cdeg_s[0]/100.0, a->angle_cdeg[1]/100.0, a->rate_cdeg_s[1]/100.0,
+          a->angle_cdeg[2]/100.0, a->rate_cdeg_s[2]/100.0);
+      } else { (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "Attitude unavailable in this frame"); }
+    } else { (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "No fresh motor output"); }
   }
   UiRowsFinish(6U, "N/A");
+}
+
+/** @brief 显示可组合的设置和当前运行结果；不在渲染路径计算模型。 */
+static void Display_LvglUpdateAttitudeSim(void)
+{
+  const App_AttitudeSimResult_t *r = App_AttitudeSimResult();
+  const uint8_t running = (uint8_t)(r->status == APP_SIM_RUNNING);
+  static const char *const statuses[] = {"Ready", "Running", "Done"};
+  uint8_t i;
+
+  s_content_pending = 0U;
+  s_secondary_due_ms = s_last_tick_ms + 200U;
+  s_sim_rendered_status = r->status;
+  for (i = 0U; i < s_button_used; i++) {
+    UiButton_t *b = &s_buttons[i];
+    if (b->action != UI_ACTION_ATTITUDE_SIM || b->argument == UI_SIM_RESET) { continue; }
+    if (running) { lv_obj_add_state(b->obj, LV_STATE_DISABLED); }
+    else { lv_obj_clear_state(b->obj, LV_STATE_DISABLED); }
+    switch (b->argument) {
+      case UI_SIM_CONTROLLER:
+        (void)UiFormat(s_sim_option_text[b->argument], sizeof(s_sim_option_text[0]), "Control %s >", s_sim_controllers[s_sim_config.controller]); break;
+      case UI_SIM_DISTURBANCE:
+        (void)UiFormat(s_sim_option_text[b->argument], sizeof(s_sim_option_text[0]), "Disturbance %s >", s_sim_disturbances[s_sim_config.disturbance]); break;
+      case UI_SIM_LIMIT:
+        (void)UiFormat(s_sim_option_text[b->argument], sizeof(s_sim_option_text[0]), "Limit %u%% >", (unsigned int)s_sim_config.limit_percent); break;
+      case UI_SIM_BIAS:
+        (void)UiFormat(s_sim_option_text[b->argument], sizeof(s_sim_option_text[0]), "Bias %+d deg >", (int)s_sim_config.bias_deg); break;
+      default: continue;
+    }
+    UiText(b->label, s_sim_option_text[b->argument]);
+  }
+
+  s_row_written = 0U;
+  (void)UiFormat(s_page_info_text, sizeof(s_page_info_text), "%s   /   %.2f s simulated",
+    statuses[r->status], (double)r->elapsed_ms / 1000.0);
+  UiText(s_page_info, s_page_info_text);
+  if (r->status == APP_SIM_IDLE) {
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "Choose settings and press Start.");
+  } else {
+    (void)UiFormat(s_row_text[0], UI_ROW_TEXT_LEN, "Run: %s / %s / limit %u%% / bias %+d deg",
+      s_sim_controllers[r->config.controller], s_sim_disturbances[r->config.disturbance],
+      (unsigned int)r->config.limit_percent, (int)r->config.bias_deg);
+    (void)UiFormat(s_row_text[1], UI_ROW_TEXT_LEN, "Target 0.00 deg    True %+.2f    Feedback %+.2f    Rate %+.2f deg/s",
+      (double)r->actual_deg, (double)r->feedback_deg, (double)r->rate_dps);
+    (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "True angle    Min %+.2f    Max %+.2f    Reverse peak %+.2f deg",
+      (double)r->min_deg, (double)r->max_deg, (double)r->reverse_peak_deg);
+    if (running) { (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Settling: measuring"); }
+    else if (r->recovered) { (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Settling: %.2f s (within 0.40 deg)", (double)r->recovery_ms/1000.0); }
+    else { (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "Settling: not settled (within 0.40 deg)"); }
+    (void)UiFormat(s_row_text[4], UI_ROW_TEXT_LEN, "Peak request %+.2f%%    Applied then %+.2f%%    Now %+.2f / %+.2f%%",
+      (double)r->peak_request_percent, (double)r->paired_applied_percent,
+      (double)r->requested_percent, (double)r->applied_percent);
+    if (r->limited_ms != 0U) {
+      (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "First limit %.2f to %.2f s    Total %.2f s",
+        (double)r->limit_first_ms/1000.0, (double)r->limit_end_ms/1000.0, (double)r->limited_ms/1000.0);
+    } else { (void)UiFormat(s_row_text[5], UI_ROW_TEXT_LEN, "No output limiting"); }
+  }
+  UiRowsFinish(6U, "");
+}
+
+/** @brief 复用固定控件池，四个设置独立选择。 */
+static void Display_LvglLayoutAttitudeSim(void)
+{
+  uint8_t i;
+  UiPanel(0U, 8, 62, 784, 272);
+  s_page_info = UiLabel("", 24, 73, 748, &lv_font_montserrat_16, UI_COLOR_ACCENT);
+  for (i = 0U; i < 4U; i++) {
+    (void)UiButton("", (lv_coord_t)(24 + 190*i), 100, 180, 39, UI_ACTION_ATTITUDE_SIM, i, 0x173749);
+  }
+  for (i = 0U; i < 6U; i++) {
+    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(146 + 24*i), 752, &lv_font_montserrat_16, UI_COLOR_TEXT);
+  }
+  (void)UiButton("Start", 24, 292, 150, 34, UI_ACTION_ATTITUDE_SIM, UI_SIM_START, 0x214C36);
+  (void)UiButton("Reset", 186, 292, 150, 34, UI_ACTION_ATTITUDE_SIM, UI_SIM_RESET, 0x173749);
+  Display_LvglUpdateAttitudeSim();
 }
 
 /** @brief 活动告警分页，全部 16 项可读；无数据与无活动告警独立表达。 */
@@ -4054,6 +4212,7 @@ static void Display_LvglLayout(void)
     case DISPLAY_HMI_PAGE_INSPECTOR: case DISPLAY_HMI_PAGE_NMEA: Display_LvglLayoutInspector(); break;
 #endif
     case DISPLAY_HMI_PAGE_SERIAL: Display_LvglLayoutSerial(); break;
+    case DISPLAY_HMI_PAGE_ATTITUDE_SIM: Display_LvglLayoutAttitudeSim(); break;
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
     case DISPLAY_HMI_PAGE_OBSERVE: Display_LvglLayoutObservation(); break;
 #endif
@@ -4164,6 +4323,11 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
 #endif
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_RECORD && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateRecording();s_secondary_due_ms=now_ms+200U; }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateSerial();s_secondary_due_ms=now_ms+200U; }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ATTITUDE_SIM && (s_content_pending ||
+             s_sim_rendered_status != App_AttitudeSimResult()->status ||
+             (s_sim_rendered_status == APP_SIM_RUNNING && (int32_t)(now_ms-s_secondary_due_ms)>=0))) {
+      Display_LvglUpdateAttitudeSim();
+    }
     else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS && (s_content_pending || (int32_t)(now_ms-s_details_due_ms) >= 0)) {
       if (s_imu_view != UI_IMU_CLOSED) { UiImuRefresh(); s_details_due_ms = now_ms + 200U; }
       else { Display_LvglUpdateDetails(); s_details_due_ms = now_ms + BUSINESS_DISPLAY_REFRESH_PERIOD_MS; }
@@ -4334,6 +4498,7 @@ Display_Result_t Display_LvglSetPage(Display_HmiPage_t page)
   if (page == DISPLAY_HMI_PAGE_INSPECTOR || page == DISPLAY_HMI_PAGE_NMEA) { return DISPLAY_ERROR; }
 #endif
   if (page <= DISPLAY_HMI_PAGE_ALARM) { s_primary_page = page; }
+  if (page != s_current_lvgl_page) { s_motor_held = 0U; }
   s_imu_view = UI_IMU_CLOSED;
   if (page == DISPLAY_HMI_PAGE_DETAILS) {
     s_details_kind = s_primary_page == DISPLAY_HMI_PAGE_FLIGHT ? UI_DETAILS_POWER :

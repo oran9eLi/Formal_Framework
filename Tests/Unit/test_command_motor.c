@@ -145,7 +145,7 @@ static int TestRejectedPulseCommandIsAtomic(void)
   (void)Px4Lite_ControlStartAutoLanding();
   Px4Lite_ControlRun(g_now_ms);
   memcpy(old_pulse, g_pulse_us, sizeof(old_pulse));
-  failures += ExpectU32("assist output before rejection", old_pulse[0], 1570U);
+  failures += ExpectU32("assist output before rejection", old_pulse[0], 1630U);
   for (i = 0U; i < PX4LITE_MOTOR_COUNT; i++) { old_update[i] = s_target_update_ms[i]; }
 
   SendMotorCommand(31013U, 1600.0f, 1600.0f, 1600.0f, 1600.0f);

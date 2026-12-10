@@ -76,6 +76,7 @@ typedef enum {
   DISPLAY_HMI_PAGE_RECORD, /**< 手动CSV及本次写入/同步结果。 */
   DISPLAY_HMI_PAGE_BARO, /**< 气压计、温度及状态。 */
   DISPLAY_HMI_PAGE_REMOTE_ID, /**< Remote ID 本机 UART4 发送状态。 */
+  DISPLAY_HMI_PAGE_ATTITUDE_SIM, /**< 本机单轴姿态仿真。 */
   DISPLAY_HMI_PAGE_COUNT       /* 页面数量 */
 } Display_HmiPage_t;
 

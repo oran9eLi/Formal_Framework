@@ -287,6 +287,7 @@ typedef struct {
   uint8_t operation_state;                   /**< 当前实验过程，见 `Px4Lite_MotorOperationState_t`。 */
   uint8_t control_mode_valid;                /**< 1 表示模式由目标设备明确上报。 */
   uint8_t operation_state_valid;              /**< 1 表示过程状态由目标设备明确上报。 */
+  Px4Lite_MotorAttitude_t attitude;           /**< 本机控制与输出的配对姿态，远端保持无效。 */
 } App_MotorSnapshot_t;
 
 /**

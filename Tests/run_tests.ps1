@@ -94,6 +94,7 @@ try {
         pi_result_notify_rpioff = $mav + @('-std=c99', '-Werror', '-Wno-type-limits', '-DTEST_RPI_DISABLED=1', 'Unit/test_pi_result_notify.c')
         rgb_platform = $mav + @('-Werror', '-Wno-type-limits', 'Unit/test_rgb_platform.c')
         control = @('-DPX4LITE_CONTROL_POWER_GATE_ENABLE=1', 'Unit/test_control_motor_logic.c', '../Framework/Src/px4lite_local_msglog.c')
+        attitude_sim = @('-Werror', 'Unit/test_attitude_sim.c')
         imu = @('Unit/test_platform_imu_axis_mapping.c')
         bmi088_spi_bus = @('-Werror', 'Unit/test_bmi088_spi_bus.c')
         bmi088_driver = @('-Werror', 'Unit/test_bmi088_driver.c')
@@ -267,6 +268,9 @@ try {
         'Px4Lite_GnssRawUplinkDiscard','Px4Lite_GnssUplinkDiscard','Px4Lite_GnssSetExperimentEnabled','Px4Lite_LoRaPause',
         'Px4Lite_LoraLabRequest','Px4Lite_StartupToneNotifyRpiResult','Px4Lite_ImuInit','Px4Lite_BaroInit',
         'Px4Lite_MavlinkRxResetLoRa')
+    $simObject = Join-Path $LogDirectory 'app_attitude_sim.o'
+    & $compiler @common @includes -c '../Business/Src/app_attitude_sim.c' -o $simObject
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compile the shared attitude simulation test object.' }
     $failed = 0
     foreach ($name in $Names) {
         if (!$cases.Contains($name)) { throw "Unknown test: $name" }
@@ -284,7 +288,7 @@ try {
                 $testCnsFlags += "-DHOST_CNS_STUB_$boundary=1"
             }
         }
-        & $compiler @common @($cases[$name]) @includes @testCnsFlags 'stubs/cns_boundary_stubs.c' -o $binary *> $buildLog
+        & $compiler @common @($cases[$name]) @includes @testCnsFlags $simObject 'stubs/cns_boundary_stubs.c' -o $binary *> $buildLog
         if ($LASTEXITCODE -ne 0) { Get-Content $buildLog; $failed++; continue }
         # LogDirectory可为绝对路径；先解析实际产物，避免将磁盘路径重复拼到Tests目录。
         $taskBinaryPath = (Resolve-Path -LiteralPath $binary).Path

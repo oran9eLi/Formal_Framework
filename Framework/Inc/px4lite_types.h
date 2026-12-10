@@ -265,6 +265,14 @@ typedef enum {
   PX4LITE_MOTOR_OP_LOCKED = 6         /**< 人工锁定，目标已清除，禁止非零油门。 */
 } Px4Lite_MotorOperationState_t;
 
+/** @brief 控制周期配对姿态，轴序为 Roll、Pitch、Yaw。 */
+typedef struct {
+  int32_t angle_cdeg[3];       /**< 控制参考系中的角度，单位 0.01°。 */
+  int32_t rate_cdeg_s[3];      /**< 控制参考系中的角速度，单位 0.01°/s。 */
+  uint8_t valid;               /**< 控制发布时关联姿态有效。 */
+  uint8_t assist_applied;      /**< 该帧输出经过姿态辅助混控。 */
+} Px4Lite_MotorAttitude_t;
+
 /**
  * @brief 电机输出命令快照。
  *
@@ -288,6 +296,7 @@ typedef struct {
   uint8_t base_percent[PX4LITE_MOTOR_COUNT];
   uint8_t control_mode;                          /**< `Px4Lite_ControlMode_t` 数值：0 直控，1 姿态辅助。 */
   uint8_t operation_state;                       /**< 当前实验过程，见 `Px4Lite_MotorOperationState_t`。 */
+  Px4Lite_MotorAttitude_t attitude;               /**< 同周期配对姿态，仅供本机读取。 */
 } Px4Lite_MotorOutputs_t;
 
 #define PX4LITE_NAV_VALID_ATTITUDE (1UL << 0) /**< 姿态角和角速度有效。 */

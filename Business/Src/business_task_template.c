@@ -12,6 +12,7 @@
 #include "business_template_config.h"
 #include "app_message_log.h"
 #include "app_data_api.h"
+#include "app_attitude_sim.h"
 #include "FreeRTOS.h"
 #include "px4lite_registry.h"
 #include "task.h"
@@ -142,6 +143,7 @@ void Business_DisplayServiceTask(void *argument)
     /* KEY0 弹出隐藏页：按下边沿即切页，整页重绘由下方立即刷新路径处理 */
     result = Business_DisplayPollKey(now_ms);
     if ((result != BUSINESS_SERVICE_OK) && (result != BUSINESS_SERVICE_IDLE)) { Business_DisplayReportResult(result, now_ms); }
+    App_StepAttitudeSim();
 
     /* 优先画完上一批。持续繁忙时仍每200ms取新数据，错过的快照不补跑。 */
     if (Business_TimeReached(now_ms, next_refresh_ms) &&

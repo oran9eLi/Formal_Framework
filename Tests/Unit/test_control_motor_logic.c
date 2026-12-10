@@ -254,12 +254,12 @@ static int TestAttitudeAssistMixesFreshRoll(void)
   failures += ExpectU32("assist target", Px4Lite_ControlSetAttitudeTarget(0, 0, 0), PX4LITE_OK);
   failures += ExpectU32("assist mode", Px4Lite_ControlSetMode(PX4LITE_CONTROL_MODE_ATTITUDE_ASSIST), PX4LITE_OK);
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("assist duty0", g_last_motor.duty_percent[0], 37U);
-  failures += ExpectU32("assist duty1", g_last_motor.duty_percent[1], 43U);
+  failures += ExpectU32("assist duty0", g_last_motor.duty_percent[0], 43U);
+  failures += ExpectU32("assist duty1", g_last_motor.duty_percent[1], 37U);
   failures += ExpectU32("assist duty2", g_last_motor.duty_percent[2], 37U);
   failures += ExpectU32("assist duty3", g_last_motor.duty_percent[3], 43U);
-  failures += ExpectU32("assist pulse0", g_pulse_us[0], 1370U);
-  failures += ExpectU32("assist pulse1", g_pulse_us[1], 1430U);
+  failures += ExpectU32("assist pulse0", g_pulse_us[0], 1430U);
+  failures += ExpectU32("assist pulse1", g_pulse_us[1], 1370U);
   return failures;
 }
 
@@ -293,12 +293,22 @@ static int TestAttitudeAssistAdjustsPulseForSmallWindDisturbance(void)
   (void)Px4Lite_ControlSetMotorThrottlePercent(3U, 40U);
   SeedAttitude(g_now_ms, 100, 0, 0, 0);
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("wind roll left pulse0", g_pulse_us[0], 1397U);
-  failures += ExpectU32("wind roll right pulse1", g_pulse_us[1], 1403U);
+  failures += ExpectU32("wind roll right pulse0", g_pulse_us[0], 1403U);
+  failures += ExpectU32("wind roll left pulse1", g_pulse_us[1], 1397U);
   failures += ExpectU32("wind roll left pulse2", g_pulse_us[2], 1397U);
   failures += ExpectU32("wind roll right pulse3", g_pulse_us[3], 1403U);
-  failures += ExpectU32("wind published pulse0", g_last_motor.pulse_us[0], 1397U);
-  failures += ExpectU32("wind published pulse1", g_last_motor.pulse_us[1], 1403U);
+  failures += ExpectU32("wind published pulse0", g_last_motor.pulse_us[0], 1403U);
+  failures += ExpectU32("wind published pulse1", g_last_motor.pulse_us[1], 1397U);
+  failures += ExpectU32("paired attitude valid", g_last_motor.attitude.valid, 1U);
+  failures += ExpectU32("paired assist applied", g_last_motor.attitude.assist_applied, 1U);
+  failures += ExpectU32("paired attitude roll", (uint32_t)g_last_motor.attitude.angle_cdeg[0], 100U);
+
+  SeedAttitude(g_now_ms, -100, 0, 0, 0);
+  Px4Lite_ControlRun(g_now_ms);
+  failures += ExpectU32("reverse roll right M1", g_pulse_us[0], 1397U);
+  failures += ExpectU32("reverse roll left M2", g_pulse_us[1], 1403U);
+  failures += ExpectU32("reverse roll left M3", g_pulse_us[2], 1403U);
+  failures += ExpectU32("reverse roll right M4", g_pulse_us[3], 1397U);
 
   SeedAttitude(g_now_ms, 0, 0, 0, 0);
   Px4Lite_ControlRun(g_now_ms);
@@ -342,9 +352,9 @@ static int TestAttitudeAssistKeepsBaseThrottleStable(void)
   failures += ExpectU32("base1 stable under assist", g_last_motor.base_percent[1], 30U);
   failures += ExpectU32("base2 stable under assist", g_last_motor.base_percent[2], 30U);
   failures += ExpectU32("base3 stable under assist", g_last_motor.base_percent[3], 30U);
-  /* 而实际输出必须确实带上修正(roll 混控 {+1,-1,+1,-1}，10 度 -> 3%)。 */
-  failures += ExpectU32("duty0 carries correction", g_last_motor.duty_percent[0], 27U);
-  failures += ExpectU32("duty1 carries correction", g_last_motor.duty_percent[1], 33U);
+  /* 实际输出带上修正，右前 M1 增 3%，左后 M2 减 3%。 */
+  failures += ExpectU32("duty0 carries correction", g_last_motor.duty_percent[0], 33U);
+  failures += ExpectU32("duty1 carries correction", g_last_motor.duty_percent[1], 27U);
 
   /* 预解锁期间硬件停在 1000us，但 base 仍须反映已接受的目标，不能被当成掉档。 */
   ResetHarness();
@@ -370,8 +380,8 @@ static int TestAttitudeAssistPreservesUnequalBaseThrottle(void)
   (void)Px4Lite_ControlSetMotorThrottlePercent(3U, 50U);
   SeedAttitude(g_now_ms, 1000, 0, 0, 0);
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("unequal base duty0", g_last_motor.duty_percent[0], 17U);
-  failures += ExpectU32("unequal base duty1", g_last_motor.duty_percent[1], 33U);
+  failures += ExpectU32("unequal base duty0", g_last_motor.duty_percent[0], 23U);
+  failures += ExpectU32("unequal base duty1", g_last_motor.duty_percent[1], 27U);
   failures += ExpectU32("unequal base duty2", g_last_motor.duty_percent[2], 37U);
   failures += ExpectU32("unequal base duty3", g_last_motor.duty_percent[3], 53U);
   return failures;
@@ -392,9 +402,9 @@ static int TestAttitudeAssistCorrectsPositivePitch(void)
   (void)Px4Lite_ControlSetAttitudeTarget(0, 0, 0);
   (void)Px4Lite_ControlSetMode(PX4LITE_CONTROL_MODE_ATTITUDE_ASSIST);
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("pitch front-left", g_last_motor.duty_percent[0], 43U);
-  failures += ExpectU32("pitch front-right", g_last_motor.duty_percent[1], 43U);
-  failures += ExpectU32("pitch rear-left", g_last_motor.duty_percent[2], 37U);
+  failures += ExpectU32("pitch front-right", g_last_motor.duty_percent[0], 43U);
+  failures += ExpectU32("pitch rear-left", g_last_motor.duty_percent[1], 37U);
+  failures += ExpectU32("pitch front-left", g_last_motor.duty_percent[2], 43U);
   failures += ExpectU32("pitch rear-right", g_last_motor.duty_percent[3], 37U);
   return failures;
 }
@@ -415,9 +425,9 @@ static int TestAttitudeAssistCorrectsPositiveYaw(void)
   (void)Px4Lite_ControlSetAttitudeTarget(0, 0, 0);
   (void)Px4Lite_ControlSetMode(PX4LITE_CONTROL_MODE_ATTITUDE_ASSIST);
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("yaw cw motor1", g_last_motor.duty_percent[0], 43U);
+  failures += ExpectU32("yaw ccw motor1", g_last_motor.duty_percent[0], 37U);
   failures += ExpectU32("yaw ccw motor2", g_last_motor.duty_percent[1], 37U);
-  failures += ExpectU32("yaw ccw motor3", g_last_motor.duty_percent[2], 37U);
+  failures += ExpectU32("yaw cw motor3", g_last_motor.duty_percent[2], 43U);
   failures += ExpectU32("yaw cw motor4", g_last_motor.duty_percent[3], 43U);
   return failures;
 }
@@ -449,9 +459,9 @@ static int TestAttitudeAssistClampsCorruptNavigation(void)
   (void)Px4Lite_ControlSetAttitudeTarget(0, 0, 0);
   (void)Px4Lite_ControlSetMode(PX4LITE_CONTROL_MODE_ATTITUDE_ASSIST);
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("corrupt nav duty0", g_last_motor.duty_percent[0], 40U);
-  failures += ExpectU32("corrupt nav duty1", g_last_motor.duty_percent[1], 0U);
-  failures += ExpectU32("corrupt nav duty2", g_last_motor.duty_percent[2], 80U);
+  failures += ExpectU32("corrupt nav duty0", g_last_motor.duty_percent[0], 0U);
+  failures += ExpectU32("corrupt nav duty1", g_last_motor.duty_percent[1], 80U);
+  failures += ExpectU32("corrupt nav duty2", g_last_motor.duty_percent[2], 40U);
   failures += ExpectU32("corrupt nav duty3", g_last_motor.duty_percent[3], 40U);
   return failures;
 }
@@ -490,12 +500,12 @@ static int TestAttitudeAssistBridgesTransientNavigationGap(void)
   }
   SeedAttitude(g_now_ms, 1000, 0, 0, 0);
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("gap seed corrected duty0", g_last_motor.duty_percent[0], 37U);
+  failures += ExpectU32("gap seed corrected duty0", g_last_motor.duty_percent[0], 43U);
 
   g_navigation_ready = 0U;
   g_now_ms += PX4LITE_CONTROL_PERIOD_MS;
   Px4Lite_ControlRun(g_now_ms);
-  failures += ExpectU32("short navigation gap keeps correction", g_last_motor.duty_percent[0], 37U);
+  failures += ExpectU32("short navigation gap keeps correction", g_last_motor.duty_percent[0], 43U);
 
   for (i = 0U; i <= (PX4LITE_IMU_MAX_AGE_MS / PX4LITE_CONTROL_PERIOD_MS); i++) {
     g_now_ms += PX4LITE_CONTROL_PERIOD_MS;
