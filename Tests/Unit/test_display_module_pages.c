@@ -1452,13 +1452,14 @@ static void TestEscCalibrationPage(void)
   s_esc_mock.power_off = 1U;
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_ESC_CAL) == DISPLAY_OK);
   CompleteLayout();
+  assert(HasVisibleLabel("ESC Cal W2"));
   AssertLabelContains(s_page_info, "Off confirmed");
   high = RadioButton(UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH);
   assert(high->obj->state & LV_STATE_DISABLED);
   assert(!(s_esc_cal_track->state & LV_STATE_DISABLED));
   assert(s_motor_pwm_bars[0]->flags & LV_OBJ_FLAG_HIDDEN);
-  assert(s_esc_cal_track->coords.x2-s_esc_cal_track->coords.x1+1 == 650);
-  assert(s_esc_cal_preview_label->coords.x1 > s_esc_cal_track->coords.x2);
+  assert(s_esc_cal_track->coords.x2-s_esc_cal_track->coords.x1+1 == 746);
+  assert(s_esc_cal_preview_label->coords.y2 < s_esc_cal_track->coords.y1);
   UiEscCalAction(PX4LITE_ESC_HIGH);
   assert(!s_esc_calls);
   s_content_pending = 0U;

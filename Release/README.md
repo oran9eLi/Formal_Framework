@@ -2,16 +2,18 @@
 
 ## 先看这里
 
+**当前烧录候选统一从 [CNS实训箱.hex](Latest/CNS实训箱.hex) 获取。** 实训箱上电后，进入电调校准页核对左上角 `ESC Cal W2`。文件校验、软件验证与实板状态见 [Latest 清单](Latest/MANIFEST.md)。此前分散的五份 HEX 已合并索引到 [历史归档](Archive/2026-12-10_CNS固件归档清单.md)。
+
 本目录同时保存发布计划、验证记录和历史候选，并非里面所有文件都属于当前固件。开发过程的原因和代码改动写在[开发日志目录](../Development_Guide/Change_History/README.md)，电源、电机等当前保留功能见[已落地功能汇总](../Development_Guide/Change_History/2026-11-06_已落地功能与验证状态汇总.md)。
 
 | 要找什么 | 当前入口 |
 |---|---|
-| R120 IMU 通用测量及本机记录 | 本次固件与操作说明，Measurement 下支持手动、延时、周期及最多 10 条 RAM 记录，实板待验 |
-| R120 IMU 本机测量与教学解算 | 固件、操作说明和校验，含原 LoRa Lab。未改树莓派或启用曲线，实板待验 |
-| R120 LoRa Lab 专项实验 | 独立 Keil 候选、双接收端工具及校验值，包含前版 21 dBm 门限、插拔静音、屏幕和 GNSS 修改，实板待验 |
-| R120 LoRa 发射功率限制与模块插拔静音 | 本地 Keil 测试固件及校验值，继承屏幕和 GNSS 修改。超出 21 dBm 或无有效功率读回时禁止 LoRa 无线发送，保留接收和配置 |
-| R120 屏幕刷新与触摸优化 | 本地 Keil 测试固件及校验值，已包含 GNSS 串口快速重试与诊断，实屏待验 |
-| R120 GNSS 串口快速重试与诊断 | 本地 Keil 候选及校验值，含 USART1 轻量诊断，尚未烧录验收 |
+| R120 IMU 通用测量及本机记录 | [本次固件与操作说明](Archive/2026-12-08_imu-records/MANIFEST.md)，Measurement 下支持手动、延时、周期及最多 10 条 RAM 记录，实板待验 |
+| R120 IMU 本机测量与教学解算 | [固件、操作说明和校验](Archive/2026-12-08_imu-lab/MANIFEST.md)，含原 LoRa Lab。未改树莓派或启用曲线，实板待验 |
+| R120 LoRa Lab 专项实验 | [独立 Keil 候选、双接收端工具及校验值](Archive/2026-12-07_lora-lab/MANIFEST.md)，包含前版 21 dBm 门限、插拔静音、屏幕和 GNSS 修改，实板待验 |
+| R120 LoRa 发射功率限制与模块插拔静音 | [本地 Keil 测试固件及校验值](Archive/2026-12-07_lora-power-silent/MANIFEST.md)，继承屏幕和 GNSS 修改。超出 21 dBm 或无有效功率读回时禁止 LoRa 无线发送，保留接收和配置 |
+| R120 屏幕刷新与触摸优化 | [本地 Keil 测试固件及校验值](Archive/2026-12-07_display-adaptive/MANIFEST.md)，已包含 GNSS 串口快速重试与诊断，实屏待验 |
+| R120 GNSS 串口快速重试与诊断 | [本地 Keil 候选及校验值](Archive/2026-12-07_gnss-uart-retry/MANIFEST.md)，含 USART1 轻量诊断，尚未烧录验收 |
 | 当前代码与develop集成 | [本次记录](../Development_Guide/Change_History/2026-11-18_当前版本提交与develop合入.md)；PR #3已合并develop，本轮Keil0/0、178/185；新增发布二进制/历史验证归档留本地 |
 | 当前源码Git提交与main集成记录 | [提交与合入日志](../Development_Guide/Change_History/2026-11-12_当前版本提交与main合入.md)，已公开推送GNSS并经[PR #2](https://github.com/oran9eLi/Formal_Framework/pull/2)合入远端main；授权续作生产输入复核不变，原37组host/Keil0/0证据及实板边界见日志 |
 | 当前树莓派控制/配置声光提示候选（继承E73传感器诊断） | [固件及说明](Archive/2026-11-12_rpi-command-feedback/MANIFEST.md)，27组相关回归、最终三配置Keil全量0/0；实际双鸣双闪待验，GNSS等原问题保持 |
@@ -43,9 +45,9 @@
 | 普通版可烧录文件 | [cns-f407-p25-fixed115200-20261106.hex](Archive/2026-11-06_p25-fixed115200/cns-f407-p25-fixed115200-20261106.hex)，固定115200、正常GNSS状态与UTC显示 |
 | 当前完成度、问题和验收证据 | [V1.0_执行台账.md](V1.0_执行台账.md)，进度唯一维护入口 |
 | 每次修改的详细开发日志 | [Development_Guide/Change_History/](../Development_Guide/Change_History/README.md) |
-| 较早发布的历史说明 | [Latest/MANIFEST.md](Latest/MANIFEST.md)：本工作区目前只有11月3日说明，没有HEX/AXF/MAP，不是本次最新固件下载入口 |
+| 较早发布的历史说明 | [2026-11-03 原归档说明](Archive/2026-11-03_Latest原归档说明.md)，保留旧版身份及原发布链接 |
 
-以上以2026-11-06本地实际文件为准。Latest目录名不证明文件是最新源码或已通过整机验收；选择固件要看对应MANIFEST、实际文件及SHA。
+本页顶部指向当前本地候选，表格同时保留早期历史。烧录前以 Latest 的具体版本、屏幕标记与 SHA-256 为准，整机验收状态查阅执行台账。
 
 ## 为什么有这么多文件
 
@@ -56,7 +58,7 @@ E45盘点的文件数量主要来自522份小型测试日志；空间主要由�
 | 位置或文件 | 用途 |
 |---|---|
 | `Archive/日期_主题/` | 某次候选或历史版本；用于追溯、比较、必要时回退 |
-| `Latest/` | 既有默认发布入口；当前本地只留旧清单，本轮候选没有自动覆盖这里 |
+| `Latest/` | 本地默认发布入口，唯一烧录文件为 `CNS实训箱.hex`，同次构建证据由清单关联 |
 | `V1.0_里程碑计划.md`、`*_准备*`、`*_实施计划*` | 范围、顺序和执行方案，不代表功能已完成 |
 | `V1.0_执行台账.md` | 当前任务、范围决定、问题关闭与发布状态 |
 | `*_验证*`、`*_VALIDATION*`、`*_ACCEPTANCE*` | 检查步骤、软件/实板结果和未完成项 |
@@ -154,8 +156,8 @@ E45盘点的文件数量主要来自522份小型测试日志；空间主要由�
 
 ## 产物归档规则
 
-- `Latest/`：选定的默认发布入口；内容以实际文件及MANIFEST为准，本地软件候选不会自动覆盖。当前目录仅有历史说明，实际最新本地候选见本页开头。
-- `Archive/`：需要长期保留的版本，按日期和版本号建立子目录。
+- `Latest/`：默认下载入口。符合更新条件后才替换当前候选，固定文件名为 `CNS实训箱.hex`。
+- `Archive/`：保留已有日期子目录。此次集中整理的历史 HEX 直接放在现有目录，使用带日期和版本的文件名，并登记到历史清单。
 
 只有满足以下条件才允许更新 `Latest/`：
 
