@@ -40,6 +40,8 @@
 /** @brief 圆圈最多请求 25 Hz。沿用 2 ms 软预算，在途帧完成前不积压新帧。 */
 #define DISPLAY_LVGL_HUD_PERIOD_MS 40U
 #define UI_ESC_PREVIEW_PERIOD_MS 33U /**< 校准滑条数字最多约 30 次/s，滑块本身不等待。 */
+#define UI_ESC_THUMB_HALF_W 8       /**< 滑块左右半宽，包含失效矩形预留。 */
+#define UI_ESC_DAMAGE_HALF_H 7      /**< 上下失效半径，整个滑条动态区不超过 16 行。 */
 #define DISPLAY_LVGL_VALUE_TEXT_LEN 32U
 #define UI_LABEL_COUNT 48U
 #define UI_BUTTON_COUNT 16U
@@ -107,6 +109,7 @@ static uint8_t s_esc_cal_start_percent; /**< 手势取消时恢复的上一次�
 static uint8_t s_esc_cal_preview_pending;
 static uint32_t s_esc_cal_preview_due_ms;
 static lv_obj_t *s_esc_cal_preview_label;
+static lv_obj_t *s_esc_cal_track;
 static char s_esc_cal_preview_text[16];
 static Px4Lite_EscCalPhase_t s_esc_cal_page_phase;
 static Px4Lite_Result_t s_esc_cal_request;
@@ -1672,13 +1675,29 @@ static void UiMotorHoldClick(const UiButton_t *button)
   s_content_pending = 1U;
 }
 
-/** @brief 选择百分比后直接更新滑块，不经动画或控制请求。 */
+/** @brief 滑块在有留边的轨道内移动，保持两端完整可见。 */
+static lv_coord_t UiEscCalThumbX(const lv_area_t *area, uint8_t percent)
+{
+  return (lv_coord_t)(area->x1 + UI_ESC_THUMB_HALF_W +
+    ((area->x2 - area->x1 - 2 * UI_ESC_THUMB_HALF_W) * percent + 50) / 100);
+}
+
+/** @brief 只重画新旧滑块之间的矮条，协作刷新时不分条显示不同位置的滑块。 */
 static void UiEscCalSetPosition(uint8_t percent)
 {
+  lv_area_t area, dirty;
+  lv_coord_t old_x, new_x, middle;
   if (s_esc_cal_percent == percent) { return; }
+  lv_obj_get_coords(s_esc_cal_track, &area);
+  old_x = UiEscCalThumbX(&area, s_esc_cal_percent);
+  new_x = UiEscCalThumbX(&area, percent);
+  middle = (lv_coord_t)((area.y1 + area.y2) / 2);
+  dirty.x1 = (lv_coord_t)(LV_MIN(old_x,new_x) - UI_ESC_THUMB_HALF_W);
+  dirty.x2 = (lv_coord_t)(LV_MAX(old_x,new_x) + UI_ESC_THUMB_HALF_W);
+  dirty.y1 = (lv_coord_t)(middle - UI_ESC_DAMAGE_HALF_H);
+  dirty.y2 = (lv_coord_t)(middle + UI_ESC_DAMAGE_HALF_H);
   s_esc_cal_percent = percent;
-  /* 原生 slider 的 PRESSING 默认创建动画，即使样式动画时间为 0。这里直接移动滑块。 */
-  lv_slider_set_value(s_motor_pwm_bars[0], percent, LV_ANIM_OFF);
+  lv_obj_invalidate_area(s_esc_cal_track, &dirty);
   s_esc_cal_preview_pending = 1U;
 }
 
@@ -1702,28 +1721,56 @@ static void UiEscCalTouch(lv_event_code_t code, uint8_t percent)
   }
 }
 
-/** @brief 校准页接管触摸事件，其余复用场景仍使用原生 slider。 */
+/** @brief 轨道、填充和滑块的全部像素落在同一个 15 行更新区域内。 */
+static void UiEscCalDraw(lv_event_t *event)
+{
+  lv_area_t area, bar, thumb;
+  lv_draw_rect_dsc_t rect;
+  lv_coord_t mid, x;
+  lv_draw_ctx_t *draw = lv_event_get_draw_ctx(event);
+  lv_obj_get_coords(s_esc_cal_track, &area);
+  mid = (lv_coord_t)((area.y1 + area.y2) / 2);
+  x = UiEscCalThumbX(&area, s_esc_cal_percent);
+  bar.x1 = UiEscCalThumbX(&area, 0U);
+  bar.x2 = UiEscCalThumbX(&area, 100U);
+  bar.y1 = (lv_coord_t)(mid-3);
+  bar.y2 = (lv_coord_t)(mid+3);
+  lv_draw_rect_dsc_init(&rect);
+  rect.bg_color = lv_color_hex(0x2B4052);
+  lv_draw_rect(draw, &rect, &bar);
+  bar.x2 = x;
+  rect.bg_color = lv_color_hex(UI_COLOR_ACCENT);
+  lv_draw_rect(draw, &rect, &bar);
+  thumb.x1 = (lv_coord_t)(x-UI_ESC_THUMB_HALF_W+1);
+  thumb.x2 = (lv_coord_t)(x+UI_ESC_THUMB_HALF_W-1);
+  thumb.y1 = (lv_coord_t)(mid-6);
+  thumb.y2 = (lv_coord_t)(mid+6);
+  rect.radius = 3;
+  rect.bg_color = lv_color_hex(lv_obj_has_state(s_esc_cal_track, LV_STATE_DISABLED) ? 0x8BA0B4 : 0xFFFFFF);
+  lv_draw_rect(draw, &rect, &thumb);
+}
+
+/** @brief 校准轨道的触摸区比实际绘制区域高，端点仍可直接点击。 */
 static void UiEscCalSliderEvent(lv_event_t *event)
 {
   lv_event_code_t code = lv_event_get_code(event);
-  lv_obj_t *slider;
   lv_indev_t *indev;
   lv_point_t touch;
   lv_area_t track;
-  int32_t width, offset;
+  int32_t left, width, offset;
   if (s_current_lvgl_page != DISPLAY_HMI_PAGE_ESC_CAL) { return; }
+  if (code == LV_EVENT_DRAW_MAIN) { UiEscCalDraw(event); return; }
   if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) { return; }
-  lv_event_stop_processing(event);
   if (code == LV_EVENT_PRESS_LOST) { UiEscCalTouch(code, 0U); return; }
-  slider = lv_event_get_target(event);
-  if (s_layout_requested || s_layout_stage != 0U || lv_obj_has_state(slider, LV_STATE_DISABLED)) { return; }
+  if (s_layout_requested || s_layout_stage != 0U || lv_obj_has_state(s_esc_cal_track, LV_STATE_DISABLED)) { return; }
   indev = lv_indev_get_act();
   if (indev == 0 || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) { return; }
   lv_indev_get_point(indev, &touch);
-  lv_obj_get_coords(slider, &track);
-  width = track.x2 - track.x1;
+  lv_obj_get_coords(s_esc_cal_track, &track);
+  left = UiEscCalThumbX(&track, 0U);
+  width = UiEscCalThumbX(&track, 100U) - left;
   if (width <= 0) { return; }
-  offset = LV_CLAMP(0, touch.x - track.x1, width);
+  offset = LV_CLAMP(0, touch.x - left, width);
   UiEscCalTouch(code, (uint8_t)((offset * 100 + width / 2) / width));
 }
 
@@ -2217,7 +2264,11 @@ static void Display_LvglInitWorkspace(void)
     lv_obj_add_event_cb(s_motor_pwm_bars[i], Display_LvglMotorSliderEventCb, LV_EVENT_ALL,
                        (void *)(uintptr_t)(DISPLAY_HMI_VAR_MOTOR_PWM_1 + i));
   }
-  lv_obj_add_event_cb(s_motor_pwm_bars[0], UiEscCalSliderEvent, LV_EVENT_ALL | LV_EVENT_PREPROCESS, 0);
+  s_esc_cal_track = lv_obj_create(s_screen);
+  lv_obj_remove_style_all(s_esc_cal_track);
+  lv_obj_add_style(s_esc_cal_track, &s_base_style, 0);
+  UiInitGeometry(s_esc_cal_track);
+  lv_obj_add_event_cb(s_esc_cal_track, UiEscCalSliderEvent, LV_EVENT_ALL, 0);
   s_attitude_obj = lv_obj_create(s_screen);
   lv_obj_remove_style_all(s_attitude_obj);
   lv_obj_add_style(s_attitude_obj, &s_base_style, 0);
@@ -2259,6 +2310,7 @@ static void Display_LvglResetWorkspace(void)
     s_motor_pulse_labels[i] = 0;
   }
   lv_obj_add_flag(s_attitude_obj, LV_OBJ_FLAG_HIDDEN);
+  if (s_esc_cal_track) { lv_obj_add_flag(s_esc_cal_track, LV_OBJ_FLAG_HIDDEN); }
   for (i = 0U; i < DISPLAY_HMI_VAR_COUNT; i++) { s_value_slots[i].label = 0; }
   for (i = 0U; i < UI_TEXT_ROWS; i++) { s_row_labels[i] = 0; }
   s_alarm_header = 0; s_page_info = 0; s_runtime_label = 0; s_freeze_label = 0;
@@ -3273,8 +3325,8 @@ static void Display_LvglUpdateEscCalibration(void)
         (b->argument == PX4LITE_ESC_FINISH && !finish)) { lv_obj_add_state(b->obj, LV_STATE_DISABLED); }
     else { lv_obj_clear_state(b->obj, LV_STATE_DISABLED); }
   }
-  if (ready || st.phase == PX4LITE_ESC_CAL_HIGH) { lv_obj_clear_state(s_motor_pwm_bars[0], LV_STATE_DISABLED); }
-  else { lv_obj_add_state(s_motor_pwm_bars[0], LV_STATE_DISABLED); }
+  if (ready || st.phase == PX4LITE_ESC_CAL_HIGH) { lv_obj_clear_state(s_esc_cal_track, LV_STATE_DISABLED); }
+  else { lv_obj_add_state(s_esc_cal_track, LV_STATE_DISABLED); }
   if (result != PX4LITE_OK) {
     UiText(s_page_info, "ESC Calibration unavailable");
   } else {
@@ -3313,7 +3365,7 @@ static void Display_LvglUpdateEscCalibration(void)
   UiEscCalPreview(s_last_tick_ms);
 }
 
-/** @brief 复用已有滑条对象及固定按钮池，急停始终有本页入口。 */
+/** @brief 使用独立轨道和固定按钮池，急停始终有本页入口。 */
 static void Display_LvglLayoutEscCalibration(void)
 {
   unsigned i;
@@ -3325,13 +3377,9 @@ static void Display_LvglLayoutEscCalibration(void)
   s_esc_cal_preview_label = UiLabel("", 619, 247, 151, &lv_font_montserrat_16, UI_COLOR_TEXT);
   s_esc_cal_preview_pending = 1U;
   s_esc_cal_preview_due_ms = s_last_tick_ms;
-  s_control_update_active = 1U;
-  lv_slider_set_range(s_motor_pwm_bars[0], 0, 100);
-  lv_slider_set_value(s_motor_pwm_bars[0], s_esc_cal_percent, LV_ANIM_OFF);
-  s_control_update_active = 0U;
-  lv_obj_set_pos(s_motor_pwm_bars[0], 26, 246);
-  lv_obj_set_size(s_motor_pwm_bars[0], 548, 24);
-  lv_obj_clear_flag(s_motor_pwm_bars[0], LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_pos(s_esc_cal_track, 26, 237);
+  lv_obj_set_size(s_esc_cal_track, 548, 42);
+  lv_obj_clear_flag(s_esc_cal_track, LV_OBJ_FLAG_HIDDEN);
   (void)UiButton("Send High", 24, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH, 0x214C36);
   (void)UiButton("Set Low", 176, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW, 0x214C36);
   (void)UiButton("Finish", 328, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_FINISH, 0x173749);

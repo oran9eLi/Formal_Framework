@@ -15,7 +15,7 @@ typedef void *TaskHandle_t;
 #include "../../Display/Src/display_lvgl_font_zh.c"
 #pragma GCC diagnostic pop
 
-#define TEST_OBJECTS (UI_LABEL_COUNT + UI_BUTTON_COUNT * 2U + UI_STATUS_COUNT + 8U)
+#define TEST_OBJECTS (UI_LABEL_COUNT + UI_BUTTON_COUNT * 2U + UI_STATUS_COUNT + 9U)
 static lv_obj_t s_objects[TEST_OBJECTS];
 static const char *s_text[TEST_OBJECTS];
 static Px4Lite_ModuleExperimentDisplay_t s_framework_display;
@@ -26,6 +26,8 @@ static Px4Lite_SensorImu_t s_framework_imu;
 static Px4Lite_MotorOutputs_t s_framework_motor;
 static Px4Lite_EscCalStatus_t s_esc_mock;
 static unsigned s_esc_calls;
+static lv_area_t s_esc_dirty;
+static unsigned s_esc_dirty_count;
 
 /** @brief UI 专项模拟 Control 已确认的校准阶段与脉宽。 */
 Px4Lite_Result_t Px4Lite_ControlEscCalibrate(Px4Lite_EscCalAction_t action)
@@ -144,6 +146,15 @@ char *lv_label_get_text(const lv_obj_t *obj)
 void lv_obj_set_pos(lv_obj_t *obj, lv_coord_t x, lv_coord_t y) { obj->coords.x1=x; obj->coords.y1=y; }
 void lv_obj_set_size(lv_obj_t *obj, lv_coord_t w, lv_coord_t h)
 { obj->coords.x2=obj->coords.x1+w-1; obj->coords.y2=obj->coords.y1+h-1; }
+void lv_obj_get_coords(const lv_obj_t *obj, lv_area_t *coords) { *coords = obj->coords; }
+void lv_obj_invalidate_area(const lv_obj_t *obj, const lv_area_t *area)
+{
+  assert(obj == s_esc_cal_track);
+  assert(area->x1 >= obj->coords.x1 && area->x2 <= obj->coords.x2);
+  assert(area->y1 >= obj->coords.y1 && area->y2 <= obj->coords.y2);
+  s_esc_dirty = *area;
+  s_esc_dirty_count++;
+}
 void lv_obj_set_height(lv_obj_t *obj, lv_coord_t h) { (void)obj; (void)h; }
 void lv_label_set_long_mode(lv_obj_t *obj, lv_label_long_mode_t mode) { (void)obj; (void)mode; }
 lv_label_long_mode_t lv_label_get_long_mode(const lv_obj_t *obj) { (void)obj; return LV_LABEL_LONG_CLIP; }
@@ -189,6 +200,7 @@ static void BindPool(void)
   for (i = 0U; i < 3U; i++) { s_panels[i] = &s_objects[TEST_OBJECTS - 8U + i]; }
   for (i = 0U; i < 4U; i++) { s_motor_pwm_bars[i] = &s_objects[TEST_OBJECTS - 5U + i]; }
   s_attitude_obj = &s_objects[TEST_OBJECTS - 1U];
+  s_esc_cal_track = &s_objects[TEST_OBJECTS - 9U];
 }
 
 /** @brief 共享状态快照经真实 App 入口进入显示所有者。 */
@@ -1443,12 +1455,17 @@ static void TestEscCalibrationPage(void)
   AssertLabelContains(s_page_info, "Off confirmed");
   high = RadioButton(UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH);
   assert(high->obj->state & LV_STATE_DISABLED);
-  assert(!(s_motor_pwm_bars[0]->state & LV_STATE_DISABLED));
+  assert(!(s_esc_cal_track->state & LV_STATE_DISABLED));
+  assert(s_motor_pwm_bars[0]->flags & LV_OBJ_FLAG_HIDDEN);
   UiEscCalAction(PX4LITE_ESC_HIGH);
   assert(!s_esc_calls);
   s_content_pending = 0U;
   UiEscCalTouch(LV_EVENT_PRESSED, 18U);
   UiEscCalTouch(LV_EVENT_PRESSING, 100U);
+  assert(s_esc_dirty_count == 2U);
+  assert(s_esc_dirty.y2-s_esc_dirty.y1+1 == 15);
+  assert(s_esc_dirty.x2 == s_esc_cal_track->coords.x2);
+  assert(s_esc_dirty.x1 > s_esc_cal_track->coords.x1);
   UiEscCalAction(PX4LITE_ESC_HIGH);
   assert(!s_esc_calls && !s_content_pending && s_esc_cal_percent == 100U);
   assert(s_esc_cal_preview_pending);
