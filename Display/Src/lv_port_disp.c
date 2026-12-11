@@ -5,8 +5,8 @@
  * @details
  * 主SRAM保留800x16 RGB565单缓冲；姿态圆圈先离屏构建完整帧再集中呈现，
  * 其余区域原路批量提交，不改其缓冲容量或采样。无半帧跨10ms节拍暴露。
- * 普通区域仍以16行协作；只有完整HUD专属窄条带可用同一缓冲容纳的49行，
- * 减少一帧重复建立绘图几何的次数，不增加缓冲或改变其他区域上限。
+ * 普通区域仍以16行协作；HUD窄条带和已开始的校准滑条区域可按现有缓冲容量推进。
+ * 校准滑条可同轮完成两个滑块位置和进度线，共至多 4500 像素。
  * 原 24 行缓冲中超出既有 16 行上限的部分不被使用，精简释放 12800 B。
  * 仅支持非 full/direct 单缓冲模式；LVGL 堆仍占 CCM 起始 40 KiB。
  */
@@ -20,6 +20,7 @@
 #include "app_data_api.h"
 
 #define LV_PORT_DISP_BUF_LINES 16U
+#define LV_PORT_ESC_FRAME_PIXELS 4500U /**< 一次滑条更新的额外提交最多覆盖此像素数。 */
 #define LV_PORT_DISP_HOR_RES   DISPLAY_SSD1963_WIDTH
 #define LV_PORT_DISP_VER_RES   DISPLAY_SSD1963_HEIGHT
 
@@ -31,6 +32,10 @@ static uint32_t s_started_us;
 static uint32_t s_budget_us;
 static uint32_t s_flush_us;
 static uint32_t s_flush_max_us;
+static lv_area_t s_esc_area;   /**< 显示任务独占的滑条区域，只在校准页生效。 */
+static uint8_t s_esc_enabled;
+static uint16_t s_esc_slot;    /**< 已开始提交的脏区编号。 */
+static uint32_t s_esc_pixels_left;
 /** @brief 显示所有者独占的HUD捕获矩形及批次事实；无跨任务访问。 */
 static struct {
   uint16_t x;      /**< 帧矩形左上角X，px。 */
@@ -64,10 +69,65 @@ static void LvPortDisp_SelectRows(lv_disp_drv_t *drv)
 }
 /** @brief 在已完整捕获/提交的条带之间检查软预算；单条带超限由统计暴露。 */
 static bool LvPortDisp_Continue(lv_disp_drv_t *drv)
-{ LvPortDisp_SelectRows(drv);return (bool)(App_RuntimeGetUs()-s_started_us<s_budget_us); }
+{
+  bool budget_ok = (bool)(App_RuntimeGetUs() - s_started_us < s_budget_us);
+  LvPortDisp_SelectRows(drv);
+  if (s_esc_enabled && !s_hud_batch.active && drv) {
+    lv_disp_t *disp = lv_disp_get_default();
+    uint16_t i;
+    if (!disp) { return budget_ok; }
+    for (i = 0U; i < disp->inv_p; i++) {
+      const lv_area_t *a = &disp->inv_areas[i];
+      if (disp->inv_area_joined[i]) { continue; }
+      if (a->x2 >= a->x1 && a->y2 >= a->y1 &&
+          a->x1 >= s_esc_area.x1 && a->x2 <= s_esc_area.x2 &&
+          a->y1 >= s_esc_area.y1 && a->y2 <= s_esc_area.y2) {
+        uint32_t w = (uint32_t)lv_area_get_width(a);
+        uint32_t pixels = w * (uint32_t)lv_area_get_height(a);
+        if (s_esc_slot == i ||
+            (pixels <= s_esc_pixels_left && (budget_ok || s_esc_slot != UINT16_MAX))) {
+          if (s_esc_slot != i) { s_esc_pixels_left -= pixels; }
+          drv->refr_max_rows = (uint16_t)((LV_PORT_DISP_HOR_RES * LV_PORT_DISP_BUF_LINES) / w);
+          s_esc_slot = i;
+          return true;
+        }
+      }
+      break;
+    }
+  }
+  return budget_ok;
+}
 /** @brief 重置本轮累计计时；flush含压缩捕获及实际提交，最大单次值跨轮保留。 */
 void LvPortDisp_BeginStep(uint32_t started_us, uint32_t budget_us)
-{ s_started_us = started_us; s_budget_us = budget_us; s_flush_us = 0U; }
+{ s_started_us = started_us; s_budget_us = budget_us; s_flush_us = 0U; s_esc_slot = UINT16_MAX; s_esc_pixels_left = LV_PORT_ESC_FRAME_PIXELS; }
+/** @brief 设定校准滑条的局部提交边界。 */
+void LvPortDisp_SetEscTrackArea(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
+{
+  s_esc_enabled = (uint8_t)(width != 0U && height != 0U && height <= 42U &&
+                      (uint32_t)x+width <= LV_PORT_DISP_HOR_RES && (uint32_t)y+height <= LV_PORT_DISP_VER_RES);
+  s_esc_slot = UINT16_MAX;
+  if (s_esc_enabled) {
+    s_esc_area.x1 = (lv_coord_t)x; s_esc_area.y1 = (lv_coord_t)y;
+    s_esc_area.x2 = (lv_coord_t)(x+width-1U); s_esc_area.y2 = (lv_coord_t)(y+height-1U);
+  }
+}
+
+/** @brief 残留的滑条脏区先呈现，拖动只保留最新尚未呈现的触点。 */
+uint8_t LvPortDisp_EscTrackPending(void)
+{
+  lv_disp_t *disp;
+  uint16_t i;
+  if (!s_esc_enabled) { return 0U; }
+  disp = lv_disp_get_default();
+  if (!disp) { return 0U; }
+  for (i = 0U; i < disp->inv_p; i++) {
+    const lv_area_t *a = &disp->inv_areas[i];
+    if (!disp->inv_area_joined[i] && a->y1 <= a->y2 &&
+        a->x1 <= s_esc_area.x2 && a->x2 >= s_esc_area.x1 &&
+        a->y1 <= s_esc_area.y2 && a->y2 >= s_esc_area.y1) { return 1U; }
+  }
+  return 0U;
+}
 /** @brief 仅读取显示所有者私有计时。 */
 void LvPortDisp_GetFlushTime(uint32_t *total_us, uint32_t *maximum_us)
 { if (total_us) { *total_us = s_flush_us; } if (maximum_us) { *maximum_us = s_flush_max_us; } }

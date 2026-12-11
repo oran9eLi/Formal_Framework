@@ -22,6 +22,11 @@ void LvPortDisp_BeginStep(uint32_t started_us, uint32_t budget_us);
 /** @brief 获取本轮同步像素写入累计和单次最大耗时，us。 */
 void LvPortDisp_GetFlushTime(uint32_t *total_us, uint32_t *maximum_us);
 
+/** @brief 设置电调滑条需要在同一节拍绘完的区域；宽高为 0 时关闭。 */
+void LvPortDisp_SetEscTrackArea(uint16_t x, uint16_t y, uint16_t width, uint16_t height);
+/** @brief 是否仍有覆盖滑条的上轮脏区，避免拖动时积压新的滑块帧。 */
+uint8_t LvPortDisp_EscTrackPending(void);
+
 /**
  * @brief 为姿态圆圈建立完整离屏帧；只在LVGL旧脏区已清空时调用。
  * @return 1为本帧将离屏捕获；0保持原普通刷新路径。

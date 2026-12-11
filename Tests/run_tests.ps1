@@ -268,7 +268,8 @@ try {
         'Px4Lite_GnssRawUplinkDiscard','Px4Lite_GnssUplinkDiscard','Px4Lite_GnssSetExperimentEnabled','Px4Lite_LoRaPause',
         'Px4Lite_LoraLabRequest','Px4Lite_StartupToneNotifyRpiResult','Px4Lite_ImuInit','Px4Lite_BaroInit',
         'Px4Lite_MavlinkRxResetLoRa','Px4Lite_CopyDrivePowerSample','Px4Lite_ControlEscCalibrate',
-        'Px4Lite_ControlCopyEscCalibration','App_RequestEscCalibration','App_CopyEscCalibration')
+        'Px4Lite_ControlCopyEscCalibration','App_RequestEscCalibration','App_CopyEscCalibration','LvPortDisp_SetEscTrackArea',
+        'LvPortDisp_EscTrackPending')
     $simObject = Join-Path $LogDirectory 'app_attitude_sim.o'
     & $compiler @common @includes -c '../Business/Src/app_attitude_sim.c' -o $simObject
     if ($LASTEXITCODE -ne 0) { throw 'Failed to compile the shared attitude simulation test object.' }

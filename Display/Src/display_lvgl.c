@@ -39,9 +39,23 @@
 #define HZ_YAW_OFFSET_DEG 0.0f
 /** @brief 圆圈最多请求 25 Hz。沿用 2 ms 软预算，在途帧完成前不积压新帧。 */
 #define DISPLAY_LVGL_HUD_PERIOD_MS 40U
-#define UI_ESC_PREVIEW_PERIOD_MS 33U /**< 校准滑条数字最多约 30 次/s，滑块本身不等待。 */
+#define UI_ESC_FRAME_PERIOD_MS   20U /**< 对齐显示任务节拍，合并连续触点。 */
 #define UI_ESC_THUMB_HALF_W 8       /**< 滑块左右半宽，包含失效矩形预留。 */
-#define UI_ESC_DAMAGE_HALF_H 7      /**< 上下失效半径，整个滑条动态区不超过 16 行。 */
+#define UI_ESC_TRACK_INSET 15      /**< 滑块中心的端点留边，避开轨道圆角。 */
+#define UI_ESC_TRACK_RADIUS 10
+#define UI_ESC_THUMB_TOP 4
+#define UI_ESC_THUMB_BOTTOM 29
+#define UI_ESC_PROGRESS_TOP 33
+#define UI_ESC_PROGRESS_BOTTOM 37
+#define UI_ESC_TRACK_X 26U
+#define UI_ESC_TRACK_Y 237U
+#define UI_ESC_TRACK_WIDTH 650U
+#define UI_ESC_TRACK_HEIGHT 42U
+#define UI_OPERATION_PANEL_HEIGHT 362  /**< 操作区止于 y=424，底部导航从 y=430 开始。 */
+#define UI_OPERATION_ACTION_Y 365     /**< 操作区末排按钮的统一起始位置。 */
+#define UI_OPERATION_ACTION_HEIGHT 46 /**< 触摸高度，避免与底部导航重叠。 */
+#define UI_IMU_ROW_TOP 109
+#define UI_IMU_ROW_STEP 30
 #define DISPLAY_LVGL_VALUE_TEXT_LEN 32U
 #define UI_LABEL_COUNT 48U
 #define UI_BUTTON_COUNT 16U
@@ -52,9 +66,7 @@
 #define UI_DIAGNOSTICS_PERIOD_MS 1000U /**< 诊断页资源统计间隔，单位 ms。 */
 #define UI_ALARM_CAP 16U
 #define UI_TEXT_SLOT_COUNT (UI_LABEL_COUNT + UI_BUTTON_COUNT)
-#define UI_ALARM_SUMMARY_ROW 8U
-#define UI_ALARM_SUMMARY_COUNT 2U
-#define UI_TEXT_ROWS (UI_ALARM_SUMMARY_ROW + UI_ALARM_SUMMARY_COUNT)
+#define UI_TEXT_ROWS 8U
 #define UI_ROW_TEXT_LEN 128U
 #define UI_COLOR_TEXT 0xDCE8F2U
 #define UI_COLOR_MUTED 0x8BA0B4U
@@ -106,8 +118,9 @@ typedef struct {
 static uint8_t s_esc_cal_percent; /**< 校准页临时滑条位置，不联动普通油门。 */
 static uint8_t s_esc_cal_touched; /**< 最近已确认按在校准滑条上的手势。 */
 static uint8_t s_esc_cal_start_percent; /**< 手势取消时恢复的上一次选择。 */
+static uint8_t s_esc_cal_draw_percent; /**< 当前提交给显示的固定位置，独立于手势采样。 */
+static uint32_t s_esc_cal_frame_due_ms;
 static uint8_t s_esc_cal_preview_pending;
-static uint32_t s_esc_cal_preview_due_ms;
 static lv_obj_t *s_esc_cal_preview_label;
 static lv_obj_t *s_esc_cal_track;
 static char s_esc_cal_preview_text[16];
@@ -152,7 +165,7 @@ static lv_obj_t *s_screen;
 static lv_obj_t *s_labels[UI_LABEL_COUNT];
 static UiButton_t s_buttons[UI_BUTTON_COUNT];
 static lv_obj_t *s_dots[UI_STATUS_COUNT];
-static lv_obj_t *s_panels[3];
+static lv_obj_t *s_panels[2];
 static lv_obj_t *s_motor_pwm_bars[4];
 static lv_obj_t *s_motor_pulse_labels[4];
 static uint16_t s_motor_pulse_us[4];
@@ -1678,25 +1691,34 @@ static void UiMotorHoldClick(const UiButton_t *button)
 /** @brief 滑块在有留边的轨道内移动，保持两端完整可见。 */
 static lv_coord_t UiEscCalThumbX(const lv_area_t *area, uint8_t percent)
 {
-  return (lv_coord_t)(area->x1 + UI_ESC_THUMB_HALF_W +
-    ((area->x2 - area->x1 - 2 * UI_ESC_THUMB_HALF_W) * percent + 50) / 100);
+  return (lv_coord_t)(area->x1 + UI_ESC_TRACK_INSET +
+    ((area->x2 - area->x1 - 2 * UI_ESC_TRACK_INSET) * percent + 50) / 100);
 }
 
-/** @brief 只重画新旧滑块之间的矮条，协作刷新时不分条显示不同位置的滑块。 */
-static void UiEscCalSetPosition(uint8_t percent)
+/** @brief 分别重画两个滑块位置和细进度线，沿途的厚底轨保留。 */
+static void UiEscCalPresent(uint32_t now_ms)
 {
   lv_area_t area, dirty;
-  lv_coord_t old_x, new_x, middle;
-  if (s_esc_cal_percent == percent) { return; }
+  lv_coord_t old_x, new_x;
+  if (s_esc_cal_draw_percent == s_esc_cal_percent || (int32_t)(now_ms-s_esc_cal_frame_due_ms) < 0 ||
+      LvPortDisp_EscTrackPending()) { return; }
   lv_obj_get_coords(s_esc_cal_track, &area);
-  old_x = UiEscCalThumbX(&area, s_esc_cal_percent);
-  new_x = UiEscCalThumbX(&area, percent);
-  middle = (lv_coord_t)((area.y1 + area.y2) / 2);
-  dirty.x1 = (lv_coord_t)(LV_MIN(old_x,new_x) - UI_ESC_THUMB_HALF_W);
-  dirty.x2 = (lv_coord_t)(LV_MAX(old_x,new_x) + UI_ESC_THUMB_HALF_W);
-  dirty.y1 = (lv_coord_t)(middle - UI_ESC_DAMAGE_HALF_H);
-  dirty.y2 = (lv_coord_t)(middle + UI_ESC_DAMAGE_HALF_H);
-  s_esc_cal_percent = percent;
+  old_x = UiEscCalThumbX(&area, s_esc_cal_draw_percent);
+  new_x = UiEscCalThumbX(&area, s_esc_cal_percent);
+  s_esc_cal_draw_percent = s_esc_cal_percent;
+  s_esc_cal_frame_due_ms = now_ms + UI_ESC_FRAME_PERIOD_MS;
+  dirty.x1 = (lv_coord_t)(old_x-UI_ESC_THUMB_HALF_W);
+  dirty.x2 = (lv_coord_t)(old_x+UI_ESC_THUMB_HALF_W);
+  dirty.y1 = (lv_coord_t)(area.y1+UI_ESC_THUMB_TOP);
+  dirty.y2 = (lv_coord_t)(area.y1+UI_ESC_THUMB_BOTTOM);
+  lv_obj_invalidate_area(s_esc_cal_track, &dirty);
+  dirty.x1 = (lv_coord_t)(new_x-UI_ESC_THUMB_HALF_W);
+  dirty.x2 = (lv_coord_t)(new_x+UI_ESC_THUMB_HALF_W);
+  lv_obj_invalidate_area(s_esc_cal_track, &dirty);
+  dirty.x1 = LV_MIN(old_x,new_x);
+  dirty.x2 = LV_MAX(old_x,new_x);
+  dirty.y1 = (lv_coord_t)(area.y1+UI_ESC_PROGRESS_TOP);
+  dirty.y2 = (lv_coord_t)(area.y1+UI_ESC_PROGRESS_BOTTOM);
   lv_obj_invalidate_area(s_esc_cal_track, &dirty);
   s_esc_cal_preview_pending = 1U;
 }
@@ -1709,11 +1731,10 @@ static void UiEscCalTouch(lv_event_code_t code, uint8_t percent)
     s_esc_cal_touched = 1U;
   }
   if (!s_esc_cal_touched) { return; }
-  if (code == LV_EVENT_PRESS_LOST) { UiEscCalSetPosition(s_esc_cal_start_percent); }
-  else { UiEscCalSetPosition(percent); }
+  s_esc_cal_percent = (code == LV_EVENT_PRESS_LOST) ? s_esc_cal_start_percent : percent;
   if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
     s_esc_cal_touched = 0U;
-    s_esc_cal_preview_due_ms = s_last_tick_ms;
+    s_esc_cal_frame_due_ms = s_last_tick_ms;
     s_content_pending = 1U;
     if (code == LV_EVENT_RELEASED && s_esc_cal_page_phase == PX4LITE_ESC_CAL_HIGH && percent == 0U) {
       UiEscCalAction(PX4LITE_ESC_LOW);
@@ -1721,36 +1742,42 @@ static void UiEscCalTouch(lv_event_code_t code, uint8_t percent)
   }
 }
 
-/** @brief 轨道、填充和滑块的全部像素落在同一个 15 行更新区域内。 */
+/** @brief 满高圆角底轨、细进度线和滑块使用同一帧的位置。 */
 static void UiEscCalDraw(lv_event_t *event)
 {
   lv_area_t area, bar, thumb;
   lv_draw_rect_dsc_t rect;
-  lv_coord_t mid, x;
+  lv_coord_t x;
   lv_draw_ctx_t *draw = lv_event_get_draw_ctx(event);
   lv_obj_get_coords(s_esc_cal_track, &area);
-  mid = (lv_coord_t)((area.y1 + area.y2) / 2);
-  x = UiEscCalThumbX(&area, s_esc_cal_percent);
+  x = UiEscCalThumbX(&area, s_esc_cal_draw_percent);
+  lv_draw_rect_dsc_init(&rect);
+  rect.bg_color = lv_color_hex(0x1F537D);
+  if (!draw->clip_area || draw->clip_area->x1 < area.x1+UI_ESC_TRACK_RADIUS ||
+      draw->clip_area->x2 > area.x2-UI_ESC_TRACK_RADIUS) { rect.radius = UI_ESC_TRACK_RADIUS; }
+  lv_draw_rect(draw, &rect, &area);
+  rect.radius = 0;
   bar.x1 = UiEscCalThumbX(&area, 0U);
   bar.x2 = UiEscCalThumbX(&area, 100U);
-  bar.y1 = (lv_coord_t)(mid-3);
-  bar.y2 = (lv_coord_t)(mid+3);
-  lv_draw_rect_dsc_init(&rect);
-  rect.bg_color = lv_color_hex(0x2B4052);
+  bar.y1 = (lv_coord_t)(area.y1+UI_ESC_PROGRESS_TOP);
+  bar.y2 = (lv_coord_t)(area.y1+UI_ESC_PROGRESS_BOTTOM);
+  rect.bg_color = lv_color_hex(0x162F4A);
   lv_draw_rect(draw, &rect, &bar);
   bar.x2 = x;
-  rect.bg_color = lv_color_hex(UI_COLOR_ACCENT);
-  lv_draw_rect(draw, &rect, &bar);
+  if (bar.x2 > bar.x1) {
+    rect.bg_color = lv_color_hex(UI_COLOR_ACCENT);
+    lv_draw_rect(draw, &rect, &bar);
+  }
   thumb.x1 = (lv_coord_t)(x-UI_ESC_THUMB_HALF_W+1);
   thumb.x2 = (lv_coord_t)(x+UI_ESC_THUMB_HALF_W-1);
-  thumb.y1 = (lv_coord_t)(mid-6);
-  thumb.y2 = (lv_coord_t)(mid+6);
-  rect.radius = 3;
+  thumb.y1 = (lv_coord_t)(area.y1+UI_ESC_THUMB_TOP);
+  thumb.y2 = (lv_coord_t)(area.y1+UI_ESC_THUMB_BOTTOM);
+  rect.radius = 5;
   rect.bg_color = lv_color_hex(lv_obj_has_state(s_esc_cal_track, LV_STATE_DISABLED) ? 0x8BA0B4 : 0xFFFFFF);
   lv_draw_rect(draw, &rect, &thumb);
 }
 
-/** @brief 校准轨道的触摸区比实际绘制区域高，端点仍可直接点击。 */
+/** @brief 手势只记录最新位置，释放和取消逻辑不等待绘图。 */
 static void UiEscCalSliderEvent(lv_event_t *event)
 {
   lv_event_code_t code = lv_event_get_code(event);
@@ -1774,13 +1801,13 @@ static void UiEscCalSliderEvent(lv_event_t *event)
   UiEscCalTouch(code, (uint8_t)((offset * 100 + width / 2) / width));
 }
 
-/** @brief 数字独立限频，松手或命令改变位置时立即跟上。 */
+/** @brief 数字采用与滑块同一次提交的位置。 */
 static void UiEscCalPreview(uint32_t now_ms)
 {
-  if (!s_esc_cal_preview_pending || (int32_t)(now_ms - s_esc_cal_preview_due_ms) < 0) { return; }
+  UiEscCalPresent(now_ms);
+  if (!s_esc_cal_preview_pending) { return; }
   s_esc_cal_preview_pending = 0U;
-  s_esc_cal_preview_due_ms = now_ms + UI_ESC_PREVIEW_PERIOD_MS;
-  (void)UiFormat(s_esc_cal_preview_text, sizeof(s_esc_cal_preview_text), "Select %u%%", (unsigned)s_esc_cal_percent);
+  (void)UiFormat(s_esc_cal_preview_text, sizeof(s_esc_cal_preview_text), "Select %u%%", (unsigned)s_esc_cal_draw_percent);
   UiText(s_esc_cal_preview_label, s_esc_cal_preview_text);
 }
 
@@ -1791,8 +1818,8 @@ static void UiEscCalAction(Px4Lite_EscCalAction_t action)
   s_esc_cal_request = App_RequestEscCalibration(action);
   if (s_esc_cal_request == PX4LITE_OK && action != PX4LITE_ESC_HIGH) {
     s_esc_cal_touched = 0U;
-    UiEscCalSetPosition(0U);
-    s_esc_cal_preview_due_ms = s_last_tick_ms;
+    s_esc_cal_percent = 0U;
+    s_esc_cal_frame_due_ms = s_last_tick_ms;
   }
   s_content_pending = 1U;
 }
@@ -2197,7 +2224,7 @@ static void Display_LvglInitWorkspace(void)
   lv_obj_set_style_bg_color(s_screen, lv_color_hex(0x08111A), 0);
   lv_obj_set_style_bg_opa(s_screen, LV_OPA_COVER, 0);
   lv_obj_clear_flag(s_screen, LV_OBJ_FLAG_SCROLLABLE);
-  for (i = 0U; i < 3U; i++) {
+  for (i = 0U; i < sizeof(s_panels) / sizeof(s_panels[0]); i++) {
     s_panels[i] = lv_obj_create(s_screen);
     lv_obj_remove_style_all(s_panels[i]);
     lv_obj_add_style(s_panels[i], &s_base_style, 0);
@@ -2303,7 +2330,7 @@ static void Display_LvglResetWorkspace(void)
   for (i = 0U; i < UI_STATUS_COUNT; i++) {
     lv_obj_add_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN); s_state_labels[i] = 0;
   }
-  for (i = 0U; i < 3U; i++) { lv_obj_add_flag(s_panels[i], LV_OBJ_FLAG_HIDDEN); }
+  for (i = 0U; i < sizeof(s_panels) / sizeof(s_panels[0]); i++) { lv_obj_add_flag(s_panels[i], LV_OBJ_FLAG_HIDDEN); }
   for (i = 0U; i < 4U; i++) {
     lv_obj_add_flag(s_motor_pwm_bars[i], LV_OBJ_FLAG_HIDDEN);
     s_motor_slider_dragging[i] = 0U; s_motor_touch_valid[i] = 0U;
@@ -2311,6 +2338,7 @@ static void Display_LvglResetWorkspace(void)
   }
   lv_obj_add_flag(s_attitude_obj, LV_OBJ_FLAG_HIDDEN);
   if (s_esc_cal_track) { lv_obj_add_flag(s_esc_cal_track, LV_OBJ_FLAG_HIDDEN); }
+  LvPortDisp_SetEscTrackArea(0U, 0U, 0U, 0U);
   for (i = 0U; i < DISPLAY_HMI_VAR_COUNT; i++) { s_value_slots[i].label = 0; }
   for (i = 0U; i < UI_TEXT_ROWS; i++) { s_row_labels[i] = 0; }
   s_alarm_header = 0; s_page_info = 0; s_runtime_label = 0; s_freeze_label = 0;
@@ -2331,7 +2359,7 @@ static void Display_LvglLayoutChrome(void)
 #endif
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL) { title = "Serial"; }
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ATTITUDE_SIM) { title = "Attitude Sim"; }
-  else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL) { title = "ESC Cal W2"; }
+  else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL) { title = "ESC Cal"; }
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_OBSERVE) { title = "Observe"; }
 #endif
@@ -2369,18 +2397,6 @@ static void Display_LvglLayoutChrome(void)
     (void)UiButton("\xE8""\xBF""\x94""\xE5""\x9B""\x9E""", 676, 5, 112, 48, UI_ACTION_BACK, 0, 0x173749);
   }
   Display_LvglHighlightNavigation();
-}
-
-/** @brief 同页底部复用活动告警快照，完整列表仍由页头的告警按钮打开。 */
-static void Display_LvglLayoutSummary(void)
-{
-  uint8_t i;
-  UiPanel(2U, 8, 342, 784, 82);
-  (void)UiLabel("Active Alarms", 18, 352, 130, &lv_font_montserrat_14, UI_COLOR_WARN);
-  for (i = 0U; i < UI_ALARM_SUMMARY_COUNT; i++) {
-    s_row_labels[UI_ALARM_SUMMARY_ROW + i] =
-      UiLabel("", 160, (lv_coord_t)(352 + i * 29), 620, &display_lvgl_font_zh_16, UI_COLOR_TEXT);
-  }
 }
 
 /** @brief 自检网格与活动告警摘要分别表达当前状态及未解除故障。 */
@@ -2421,22 +2437,23 @@ static void Display_LvglLayoutSelfCheck(void)
 /** @brief 总输入仅显示已启用来源的电压、电流、功率，环境测量保持独立。 */
 static void Display_LvglLayoutFlight(void)
 {
-  UiPanel(0U, 8, 62, 784, 272);
-  UiValueRow(UI_SUPPLY_VOLTAGE_ID, "Voltage", 28, 86, 140);
-  UiValueRow(UI_SUPPLY_CURRENT_ID, "Current", 28, 142, 140);
-  UiValueRow(DISPLAY_HMI_VAR_INPUT_POWER_MW, "Power", 28, 198, 140);
-  UiValueRow(DISPLAY_HMI_VAR_TEMPERATURE, "Temp", 414, 86, 140);
-  UiValueRow(DISPLAY_HMI_VAR_HUMIDITY, "Humidity", 414, 142, 140);
-  UiValueRow(DISPLAY_HMI_VAR_PRESSURE, "Pressure", 414, 198, 140);
-  (void)UiButton("Details >", 614, 285, 162, 40, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749);
+  UiPanel(0U, 8, 62, 784, UI_OPERATION_PANEL_HEIGHT);
+  UiValueRow(UI_SUPPLY_VOLTAGE_ID, "Voltage", 28, 103, 140);
+  UiValueRow(UI_SUPPLY_CURRENT_ID, "Current", 28, 179, 140);
+  UiValueRow(DISPLAY_HMI_VAR_INPUT_POWER_MW, "Power", 28, 255, 140);
+  UiValueRow(DISPLAY_HMI_VAR_TEMPERATURE, "Temp", 414, 103, 140);
+  UiValueRow(DISPLAY_HMI_VAR_HUMIDITY, "Humidity", 414, 179, 140);
+  UiValueRow(DISPLAY_HMI_VAR_PRESSURE, "Pressure", 414, 255, 140);
+  (void)UiButton("Details >", 614, UI_OPERATION_ACTION_Y, 162, UI_OPERATION_ACTION_HEIGHT,
+                 UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749);
 }
 
 /** @brief 姿态页始终保留仪表；无数据由绘制回调灰显，校准状态不随观察冻结。 */
 static void Display_LvglLayoutAttitude(void)
 {
   uint8_t closed = UiExperimentPageClosed();
-  UiPanel(0U, 8, 62, 284, 272);
-  UiPanel(1U, 300, 62, 492, 272);
+  UiPanel(0U, 8, 62, 284, UI_OPERATION_PANEL_HEIGHT);
+  UiPanel(1U, 300, 62, 492, UI_OPERATION_PANEL_HEIGHT);
   lv_obj_set_pos(s_attitude_obj, 26, 64); lv_obj_set_size(s_attitude_obj, 258, 258);
   lv_obj_clear_flag(s_attitude_obj, LV_OBJ_FLAG_HIDDEN);
   s_page_info = UiLabel("", 314, 77, 298, &lv_font_montserrat_14, UI_COLOR_ACCENT);
@@ -2444,21 +2461,24 @@ static void Display_LvglLayoutAttitude(void)
   UiMainReading(DISPLAY_HMI_VAR_PITCH, "Pitch", 470, 113, 145);
   UiMainReading(DISPLAY_HMI_VAR_YAW, "Relative yaw", 630, 113, 145);
   s_row_labels[0] = UiLabel(closed ? "Accel mg   X N/A   Y N/A   Z N/A" : "Accel mg   N/A",
-                           314, 171, 462, &lv_font_montserrat_14, UI_COLOR_TEXT);
+                           314, 185, 462, &lv_font_montserrat_14, UI_COLOR_TEXT);
   s_row_labels[1] = UiLabel(closed ? "Gyro mdps   X N/A   Y N/A   Z N/A" : "Gyro mdps   N/A",
-                           314, 196, 462, &lv_font_montserrat_14, UI_COLOR_TEXT);
+                           314, 222, 462, &lv_font_montserrat_14, UI_COLOR_TEXT);
   s_row_labels[2] = UiLabel(closed ? "Sample age N/A   Interval N/A" : "Sample age N/A",
-                           314, 221, 462, &lv_font_montserrat_14, UI_COLOR_MUTED);
+                           314, 259, 462, &lv_font_montserrat_14, UI_COLOR_MUTED);
   if (closed) {
-    (void)UiLabel("Calibration N/A", 314, 247, 460, &display_lvgl_font_zh_16, UI_COLOR_TEXT);
+    (void)UiLabel("Calibration N/A", 314, 296, 460, &display_lvgl_font_zh_16, UI_COLOR_TEXT);
   } else {
-    UiValue(DISPLAY_HMI_VAR_ATTITUDE_PHASE, 314, 247, 207);
-    s_row_labels[3] = UiLabel("", 526, 247, 250, &lv_font_montserrat_14, UI_COLOR_ACCENT);
+    UiValue(DISPLAY_HMI_VAR_ATTITUDE_PHASE, 314, 296, 207);
+    s_row_labels[3] = UiLabel("", 526, 296, 250, &lv_font_montserrat_14, UI_COLOR_ACCENT);
     s_bias_disabled = 0U;
     (void)UiButton("IMU >", 672, 68, 104, 40, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749);
-    (void)UiButton("BIAS", 310, 275, 145, 48, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_BIAS, 0x173749);
-    (void)UiButton("ZERO", 470, 275, 145, 48, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_ZERO, 0x173749);
-    (void)UiButton("RESTORE", 630, 275, 145, 48, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_RESTORE, 0x173749);
+    (void)UiButton("BIAS", 310, UI_OPERATION_ACTION_Y, 145, UI_OPERATION_ACTION_HEIGHT,
+                   UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_BIAS, 0x173749);
+    (void)UiButton("ZERO", 470, UI_OPERATION_ACTION_Y, 145, UI_OPERATION_ACTION_HEIGHT,
+                   UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_ZERO, 0x173749);
+    (void)UiButton("RESTORE", 630, UI_OPERATION_ACTION_Y, 145, UI_OPERATION_ACTION_HEIGHT,
+                   UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_RESTORE, 0x173749);
   }
 }
 
@@ -2466,23 +2486,25 @@ static void Display_LvglLayoutAttitude(void)
 static void Display_LvglLayoutGnss(void)
 {
   uint8_t closed = UiExperimentPageClosed();
-  UiPanel(0U, 8, 62, 474, 272);
-  UiPanel(1U, 490, 62, 302, 272);
+  UiPanel(0U, 8, 62, 474, UI_OPERATION_PANEL_HEIGHT);
+  UiPanel(1U, 490, 62, 302, UI_OPERATION_PANEL_HEIGHT);
   s_page_info = UiLabel("", 26, 78, 432, &lv_font_montserrat_14, UI_COLOR_ACCENT);
   UiMainReading(DISPLAY_HMI_VAR_LATITUDE, "Latitude (deg)", 26, 115, 207);
   UiMainReading(DISPLAY_HMI_VAR_LONGITUDE, "Longitude (deg)", 245, 115, 215);
-  UiValueRow(DISPLAY_HMI_VAR_ALTITUDE, "Altitude", 26, 183, 134);
-  UiValueRow(DISPLAY_HMI_VAR_GNSS_SPEED, "Ground speed", 26, 219, 134);
-  s_row_labels[1] = UiLabel("Course N/A", 26, 255, 430, &lv_font_montserrat_14, UI_COLOR_TEXT);
-  s_row_labels[0] = UiLabel("Position age N/A", 26, 289, 230, &lv_font_montserrat_14, UI_COLOR_MUTED);
+  UiValueRow(DISPLAY_HMI_VAR_ALTITUDE, "Altitude", 26, 192, 134);
+  UiValueRow(DISPLAY_HMI_VAR_GNSS_SPEED, "Ground speed", 26, 240, 134);
+  s_row_labels[1] = UiLabel("Course N/A", 26, 288, 430, &lv_font_montserrat_14, UI_COLOR_TEXT);
+  s_row_labels[0] = UiLabel("Position age N/A", 26, 336, 230, &lv_font_montserrat_14, UI_COLOR_MUTED);
   UiMainReading(DISPLAY_HMI_VAR_GNSS_FIX, "Fix", 508, 78, 265);
-  UiValueRow(DISPLAY_HMI_VAR_GNSS_SAT_COUNT, "Sats used", 508, 147, 88);
-  UiValueRow(DISPLAY_HMI_VAR_GNSS_HDOP, "HDOP", 508, 184, 88);
-  UiValueRow(DISPLAY_HMI_VAR_GNSS_TIME, "UTC", 508, 221, 88);
+  UiValueRow(DISPLAY_HMI_VAR_GNSS_SAT_COUNT, "Sats used", 508, 156, 88);
+  UiValueRow(DISPLAY_HMI_VAR_GNSS_HDOP, "HDOP", 508, 204, 88);
+  UiValueRow(DISPLAY_HMI_VAR_GNSS_TIME, "UTC", 508, 252, 88);
 #if PX4LITE_ENABLE_LOCAL_CAPTURE
-  if (!closed) { (void)UiButton("Frames >", 497, 278, 126, 44, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_NMEA, 0x173749); }
+  if (!closed) { (void)UiButton("Frames >", 497, UI_OPERATION_ACTION_Y, 126, UI_OPERATION_ACTION_HEIGHT,
+                                UI_ACTION_PAGE, DISPLAY_HMI_PAGE_NMEA, 0x173749); }
 #endif
-  if (!closed) { (void)UiButton("Details >", 633, 278, 145, 44, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749); }
+  if (!closed) { (void)UiButton("Details >", 633, UI_OPERATION_ACTION_Y, 145, UI_OPERATION_ACTION_HEIGHT,
+                                UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749); }
 }
 
 /** @brief 固定池容纳四个动作按钮；锁状态来自本机App，解锁不会隐式提交油门。 */
@@ -2491,7 +2513,7 @@ static void Display_LvglLayoutMotor(void)
   uint8_t i;
   UiButton_t *mode;
   static const char * const names[4] = {"Motor 1", "Motor 2", "Motor 3", "Motor 4"};
-  UiPanel(0U, 8, 62, 784, 272);
+  UiPanel(0U, 8, 62, 784, UI_OPERATION_PANEL_HEIGHT);
   mode = UiButton("", 548, 76, 108, 42, UI_ACTION_MOTOR_MODE, 0, 0x173749);
   (void)UiButton("ESC Cal >", 676, 5, 112, 48, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ESC_CAL, 0x173749);
   (void)UiButton("Details >", 666, 76, 110, 42, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_DETAILS, 0x173749);
@@ -2513,14 +2535,15 @@ static void Display_LvglLayoutMotor(void)
       s_control_update_active = 0U;
       lv_obj_clear_flag(s_motor_pwm_bars[i], LV_OBJ_FLAG_HIDDEN);
     }
-    UiValue(target, x - 12, 252, 112);
-    UiValue((Display_HmiVariableId_t)(DISPLAY_HMI_VAR_MOTOR_PWM_1 + i), x - 12, 278, 112);
-    s_motor_pulse_labels[i] = UiLabel(s_motor_pulse_valid[i] ? s_motor_pulse_text[i] : "N/A", x - 12, 304, 112, &lv_font_montserrat_14, UI_COLOR_MUTED);
+    UiValue(target, x - 12, 270, 112);
+    UiValue((Display_HmiVariableId_t)(DISPLAY_HMI_VAR_MOTOR_PWM_1 + i), x - 12, 310, 112);
+    s_motor_pulse_labels[i] = UiLabel(s_motor_pulse_valid[i] ? s_motor_pulse_text[i] : "N/A", x - 12, 350, 112, &lv_font_montserrat_14, UI_COLOR_MUTED);
   }
-  (void)UiButton("Ramp up", 548, 166, 228, 32, UI_ACTION_RAMP, 0, 0x173749);
-  (void)UiButton("E-Stop", 548, 204, 228, 40, UI_ACTION_ESTOP, 0, 0x782538);
-  (void)UiButton("Ramp down", 548, 250, 228, 32, UI_ACTION_DOWN, 0, 0x214C36);
-  (void)UiButton("Lock N/A", 548, 288, 228, 36, UI_ACTION_MOTOR_LOCK, 0, 0x173749);
+  (void)UiButton("Ramp up", 548, 179, 228, 40, UI_ACTION_RAMP, 0, 0x173749);
+  (void)UiButton("E-Stop", 548, 229, 228, 70, UI_ACTION_ESTOP, 0, 0x782538);
+  (void)UiButton("Ramp down", 548, 309, 228, 46, UI_ACTION_DOWN, 0, 0x214C36);
+  (void)UiButton("Lock N/A", 548, UI_OPERATION_ACTION_Y, 228, UI_OPERATION_ACTION_HEIGHT,
+                 UI_ACTION_MOTOR_LOCK, 0, 0x173749);
   UiMotorLockControls();
 }
 
@@ -2995,38 +3018,38 @@ static void UiImuRecordLayout(void)
     s_record_first_cell = s_label_used;
     for (row = 1U; row <= UI_RECORD_ROWS+1U; row++) {
       for (col = 0U; col < 3U; col++) {
-        (void)UiLabel("", (lv_coord_t)(269 + col*172), (lv_coord_t)(109 + row*22), 158,
+        (void)UiLabel("", (lv_coord_t)(269 + col*172), (lv_coord_t)(UI_IMU_ROW_TOP + row*UI_IMU_ROW_STEP), 158,
                       &lv_font_montserrat_14, row == 1U ? UI_COLOR_MUTED : UI_COLOR_TEXT);
       }
     }
     (void)UiButton("Capture now", 453, 68, 157, 40, UI_ACTION_IMU_TOOL, UI_IMU_SAVE_ONE, 0x214C36);
     (void)UiButton("Setup", 620, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_SETUP, 0x173749);
-    (void)UiButton("Field >", 24, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_FIELD, 0x173749);
-    (void)UiButton("< Page", 176, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_PREV_PAGE, 0x173749);
-    (void)UiButton("Page >", 328, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_NEXT_PAGE, 0x173749);
-    (void)UiButton("Select >", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_SELECT, 0x173749);
-    (void)UiButton("Open", 632, 285, 144, 41, UI_ACTION_IMU_VIEW, UI_IMU_REVIEW, 0x173749);
+    (void)UiButton("Field >", 24, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_FIELD, 0x173749);
+    (void)UiButton("< Page", 176, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_PREV_PAGE, 0x173749);
+    (void)UiButton("Page >", 328, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_NEXT_PAGE, 0x173749);
+    (void)UiButton("Select >", 480, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_SELECT, 0x173749);
+    (void)UiButton("Open", 632, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_VIEW, UI_IMU_REVIEW, 0x173749);
   } else if (s_imu_view == UI_IMU_SETUP) {
     (void)UiButton("< Table", 453, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_RECORDS, 0x173749);
     (void)UiButton("Clear...", 620, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_CONFIRM, 0x173749);
-    (void)UiButton(s_imu_delay_text[s_record_delay], 24, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_REC_DELAY, 0x173749);
-    (void)UiButton(s_record_gap_labels[s_record_interval], 176, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_INTERVAL, 0x173749);
-    (void)UiButton(s_record_count_labels[s_record_samples-1U], 328, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_SAMPLES, 0x173749);
-    (void)UiButton("Capture", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_RECORD, 0x214C36);
-    (void)UiButton("Stop", 632, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_RECORD_STOP, 0x782538);
+    (void)UiButton(s_imu_delay_text[s_record_delay], 24, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_REC_DELAY, 0x173749);
+    (void)UiButton(s_record_gap_labels[s_record_interval], 176, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_INTERVAL, 0x173749);
+    (void)UiButton(s_record_count_labels[s_record_samples-1U], 328, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_SAMPLES, 0x173749);
+    (void)UiButton("Capture", 480, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_RECORD, 0x214C36);
+    (void)UiButton("Stop", 632, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_RECORD_STOP, 0x782538);
   } else if (s_imu_view == UI_IMU_CONFIRM) {
-    (void)UiButton("Cancel", 24, 285, 368, 41, UI_ACTION_IMU_VIEW, UI_IMU_SETUP, 0x173749);
-    (void)UiButton("Delete records", 408, 285, 368, 41, UI_ACTION_IMU_TOOL, IMULAB_RECORD_CLEAR, 0x782538);
+    (void)UiButton("Cancel", 24, UI_OPERATION_ACTION_Y, 368, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_VIEW, UI_IMU_SETUP, 0x173749);
+    (void)UiButton("Delete records", 408, UI_OPERATION_ACTION_Y, 368, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_RECORD_CLEAR, 0x782538);
   } else {
     (void)UiButton("< Table", 453, 68, 157, 40, UI_ACTION_IMU_VIEW, UI_IMU_RECORDS, 0x173749);
     (void)UiButton(s_imu_view == UI_IMU_REVIEW ? "Attitude" : "Sensor Data", 620, 68, 157, 40, UI_ACTION_IMU_VIEW,
                    s_imu_view == UI_IMU_REVIEW ? UI_IMU_REVIEW_ANGLES : UI_IMU_REVIEW, 0x173749);
-    (void)UiButton("< Previous", 24, 285, 368, 41, UI_ACTION_IMU_TOOL, UI_IMU_PREV, 0x173749);
-    (void)UiButton("Next >", 408, 285, 368, 41, UI_ACTION_IMU_TOOL, UI_IMU_NEXT, 0x173749);
+    (void)UiButton("< Previous", 24, UI_OPERATION_ACTION_Y, 368, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_PREV, 0x173749);
+    (void)UiButton("Next >", 408, UI_OPERATION_ACTION_Y, 368, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_NEXT, 0x173749);
   }
 }
 
-/** @brief 完全复用详情页面板、8 行和 7 个按钮。保留三个页头控制及底部报警摘要。 */
+/** @brief 复用详情页面板和页头控制，八行读数与底部操作栏留出独立空间。 */
 static void UiImuLayout(void)
 {
   uint8_t i;
@@ -3034,7 +3057,7 @@ static void UiImuLayout(void)
   s_page_info = UiLabel("", 24, 78, 421, &lv_font_montserrat_16, UI_COLOR_ACCENT);
   for (i = 0U; i < 8U; i++) {
     uint8_t column = (uint8_t)(s_imu_view == UI_IMU_RECORDS && i >= 1U && i <= UI_RECORD_ROWS+1U);
-    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(109 + i * 22), column ? 238 : 752, &lv_font_montserrat_14,
+    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(UI_IMU_ROW_TOP + i * UI_IMU_ROW_STEP), column ? 238 : 752, &lv_font_montserrat_14,
                              i == 7U ? UI_COLOR_WARN : (i == 0U ? UI_COLOR_ACCENT : UI_COLOR_TEXT));
   }
   if (s_imu_view >= UI_IMU_RECORDS) { UiImuRecordLayout(); UiImuRefresh(); return; }
@@ -3043,22 +3066,22 @@ static void UiImuLayout(void)
   (void)UiButton(s_imu_view == UI_IMU_STATS ? "Attitude" : "Statistics", 620, 68, 157, 40, UI_ACTION_IMU_VIEW,
                  s_imu_view == UI_IMU_STATS ? UI_IMU_ANGLES : UI_IMU_STATS, 0x173749);
   if (s_imu_view == UI_IMU_STATS) {
-    (void)UiButton("Group >", 24, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_GROUP, 0x173749);
-    (void)UiButton(s_imu_time_text[s_imu_time_index], 176, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_TIME, 0x173749);
-    (void)UiButton("Start", 328, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_START, 0x214C36);
-    (void)UiButton("Stop", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_STOP, 0x782538);
-    (void)UiButton("Clear", 632, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_CLEAR, 0x173749);
+    (void)UiButton("Group >", 24, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_GROUP, 0x173749);
+    (void)UiButton(s_imu_time_text[s_imu_time_index], 176, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_TIME, 0x173749);
+    (void)UiButton("Start", 328, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_START, 0x214C36);
+    (void)UiButton("Stop", 480, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_STOP, 0x782538);
+    (void)UiButton("Clear", 632, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_CLEAR, 0x173749);
   } else {
-    (void)UiButton("Hold", 24, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_LATCH, 0x214C36);
-    (void)UiButton("Live", 176, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_LIVE, 0x173749);
+    (void)UiButton("Hold", 24, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_LATCH, 0x214C36);
+    (void)UiButton("Live", 176, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_LIVE, 0x173749);
     if (s_imu_view == UI_IMU_ANGLES) {
-      (void)UiButton("Init", 328, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_INIT, 0x173749);
-      (void)UiButton("Tau >", 480, 285, 144, 41, UI_ACTION_IMU_TOOL, IMULAB_TAU, 0x173749);
-      (void)UiButton("Default", 632, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_DEFAULT, 0x173749);
+      (void)UiButton("Init", 328, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_INIT, 0x173749);
+      (void)UiButton("Tau >", 480, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, IMULAB_TAU, 0x173749);
+      (void)UiButton("Default", 632, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_DEFAULT, 0x173749);
     } else {
-      (void)UiButton(s_imu_delay_text[s_imu_delay_index], 328, 285, 144, 41, UI_ACTION_IMU_TOOL, UI_IMU_DELAY, 0x173749);
-      (void)UiButton("Bias N/A", 480, 285, 144, 41, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_MODE, 0x173749);
-      (void)UiButton("IMU Records", 632, 285, 144, 41, UI_ACTION_IMU_VIEW, UI_IMU_RECORDS, 0x173749);
+      (void)UiButton(s_imu_delay_text[s_imu_delay_index], 328, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_TOOL, UI_IMU_DELAY, 0x173749);
+      (void)UiButton("Bias N/A", 480, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ATTITUDE, PX4LITE_ATTITUDE_ACTION_MODE, 0x173749);
+      (void)UiButton("IMU Records", 632, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_VIEW, UI_IMU_RECORDS, 0x173749);
     }
   }
   UiImuRefresh();
@@ -3068,28 +3091,28 @@ static void UiImuLayout(void)
 static void Display_LvglLayoutDetails(void)
 {
   uint8_t i;
-  UiPanel(0U, 8, 62, 784, 272);
+  UiPanel(0U, 8, 62, 784, UI_OPERATION_PANEL_HEIGHT);
   if (s_details_kind == UI_DETAILS_IMU && s_imu_view != UI_IMU_CLOSED) { UiImuLayout(); return; }
   s_page_info = UiLabel("", 24, 73, 472, &lv_font_montserrat_14, UI_COLOR_ACCENT);
   (void)UiButton("Next data", 648, 67, 132, 38, UI_ACTION_DETAILS_NEXT, 0, 0x173749);
   if (s_details_kind != UI_DETAILS_MOTOR) {
     if (s_details_kind == UI_DETAILS_IMU) {
-      (void)UiButton("Measurement", 26, 293, 164, 33, UI_ACTION_IMU_VIEW, UI_IMU_DATA, 0x214C36);
+      (void)UiButton("Measurement", 26, UI_OPERATION_ACTION_Y, 164, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_IMU_VIEW, UI_IMU_DATA, 0x214C36);
     }
     (void)UiButton("Serial >",504,67,132,38,UI_ACTION_PAGE,DISPLAY_HMI_PAGE_SERIAL,0x173749);
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
-    (void)UiButton("Observe >",504,293,132,33,UI_ACTION_PAGE,DISPLAY_HMI_PAGE_OBSERVE,0x173749);
+    (void)UiButton("Observe >",504, UI_OPERATION_ACTION_Y,132,UI_OPERATION_ACTION_HEIGHT,UI_ACTION_PAGE,DISPLAY_HMI_PAGE_OBSERVE,0x173749);
 #endif
-    (void)UiButton("Record >",648,293,132,33,UI_ACTION_PAGE,DISPLAY_HMI_PAGE_RECORD,0x173749);
+    (void)UiButton("Record >",648, UI_OPERATION_ACTION_Y,132,UI_OPERATION_ACTION_HEIGHT,UI_ACTION_PAGE,DISPLAY_HMI_PAGE_RECORD,0x173749);
   }
-  for (i = 0U; i < 6U; i++) { s_row_labels[i] = UiLabel("", 26, (lv_coord_t)(113 + i * 31), 748, &lv_font_montserrat_14, UI_COLOR_TEXT); }
+  for (i = 0U; i < 6U; i++) { s_row_labels[i] = UiLabel("", 26, (lv_coord_t)(113 + i * 42), 748, &lv_font_montserrat_14, UI_COLOR_TEXT); }
   if (s_details_kind == UI_DETAILS_MOTOR) {
     (void)UiButton("Attitude Sim >", 292, 67, 158, 38, UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ATTITUDE_SIM, 0x173749);
     (void)UiButton(s_motor_held != 0U ? "Live" : "Hold", 467, 67, 160, 38, UI_ACTION_MOTOR_HOLD, 0, 0x214C36);
-    (void)UiButton("Next motor", 24, 293, 150, 33, UI_ACTION_MOTOR_CHANNEL, 0, 0x173749);
-    (void)UiButton("-1%", 190, 293, 110, 33, UI_ACTION_MOTOR_STEP, 0, 0x173749);
-    (void)UiButton("+1%", 316, 293, 110, 33, UI_ACTION_MOTOR_STEP, 1, 0x173749);
-    (void)UiButton("E-Stop", 638, 293, 140, 33, UI_ACTION_ESTOP, 0, 0x782538);
+    (void)UiButton("Next motor", 24, UI_OPERATION_ACTION_Y, 150, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_MOTOR_CHANNEL, 0, 0x173749);
+    (void)UiButton("-1%", 190, UI_OPERATION_ACTION_Y, 110, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_MOTOR_STEP, 0, 0x173749);
+    (void)UiButton("+1%", 316, UI_OPERATION_ACTION_Y, 110, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_MOTOR_STEP, 1, 0x173749);
+    (void)UiButton("E-Stop", 638, UI_OPERATION_ACTION_Y, 140, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ESTOP, 0, 0x782538);
     UiMotorLockControls();
   }
   Display_LvglUpdateDetails();
@@ -3281,16 +3304,16 @@ static void Display_LvglUpdateAttitudeSim(void)
 static void Display_LvglLayoutAttitudeSim(void)
 {
   uint8_t i;
-  UiPanel(0U, 8, 62, 784, 272);
+  UiPanel(0U, 8, 62, 784, UI_OPERATION_PANEL_HEIGHT);
   s_page_info = UiLabel("", 24, 73, 748, &lv_font_montserrat_16, UI_COLOR_ACCENT);
   for (i = 0U; i < 4U; i++) {
     (void)UiButton("", (lv_coord_t)(24 + 190*i), 100, 180, 39, UI_ACTION_ATTITUDE_SIM, i, 0x173749);
   }
   for (i = 0U; i < 6U; i++) {
-    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(146 + 24*i), 752, &lv_font_montserrat_16, UI_COLOR_TEXT);
+    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(146 + 32*i), 752, &lv_font_montserrat_16, UI_COLOR_TEXT);
   }
-  (void)UiButton("Start", 24, 292, 150, 34, UI_ACTION_ATTITUDE_SIM, UI_SIM_START, 0x214C36);
-  (void)UiButton("Reset", 186, 292, 150, 34, UI_ACTION_ATTITUDE_SIM, UI_SIM_RESET, 0x173749);
+  (void)UiButton("Start", 24, UI_OPERATION_ACTION_Y, 150, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ATTITUDE_SIM, UI_SIM_START, 0x214C36);
+  (void)UiButton("Reset", 186, UI_OPERATION_ACTION_Y, 150, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ATTITUDE_SIM, UI_SIM_RESET, 0x173749);
   Display_LvglUpdateAttitudeSim();
 }
 
@@ -3299,7 +3322,8 @@ static void Display_LvglUpdateEscCalibration(void)
 {
   static const char *const phase_names[] = {"Ready", "Checking battery off", "High PWM", "Low PWM", "Sequence ended", "Canceled"};
   static const char *const reasons[] = {"", "Battery connected. Disconnect it first.", "No fresh battery-off reading.",
-    "Battery reading or voltage invalid.", "Timed out. Disconnect the motor battery.", "Stopped by user.", "PWM error. Disconnect the motor battery now."};
+    "Battery reading or voltage invalid.", "Timed out. Disconnect the motor battery.", "Stopped by user.", "PWM error. Disconnect the motor battery now.",
+    "Connect window timed out. Restart with battery off."};
   Px4Lite_EscCalStatus_t st;
   uint8_t i, ready, finish;
   Px4Lite_Result_t result = App_CopyEscCalibration(&st);
@@ -3310,13 +3334,13 @@ static void Display_LvglUpdateEscCalibration(void)
   if (result != PX4LITE_OK) { memset(&st, 0, sizeof(st)); }
   if (st.phase == PX4LITE_ESC_CAL_ABORTED && s_esc_cal_page_phase != st.phase) {
     s_esc_cal_touched = 0U;
-    UiEscCalSetPosition(0U);
-    s_esc_cal_preview_due_ms = s_last_tick_ms;
+    s_esc_cal_percent = 0U;
+    s_esc_cal_frame_due_ms = s_last_tick_ms;
   }
   s_esc_cal_page_phase = st.phase;
   ready = (uint8_t)(result == PX4LITE_OK && !st.signal_stopped && (st.phase == PX4LITE_ESC_CAL_IDLE ||
       st.phase == PX4LITE_ESC_CAL_ABORTED || st.phase == PX4LITE_ESC_CAL_FINISHED));
-  finish = (uint8_t)(st.phase == PX4LITE_ESC_CAL_LOW && st.power_seen && st.power_off);
+  finish = (uint8_t)(st.phase == PX4LITE_ESC_CAL_LOW && st.power_seen && st.power_off && !st.power_pending);
   for (i = 0U; i < s_button_used; i++) {
     UiButton_t *b = &s_buttons[i];
     if (b->action != UI_ACTION_ESC_CAL) { continue; }
@@ -3343,7 +3367,11 @@ static void Display_LvglUpdateEscCalibration(void)
       case PX4LITE_ESC_CAL_CHECK_OFF:
         (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Keep the motor battery disconnected until High PWM."); break;
       case PX4LITE_ESC_CAL_HIGH:
-        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "Connect motor battery. On two short beeps, press Set Low."); break;
+        (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "%s", st.power_seen ?
+          "On two short beeps, press Set Low." : "Connect motor battery. On two short beeps, press Set Low.");
+        (void)UiFormat(s_row_text[3], UI_ROW_TEXT_LEN, "%s: %u s",
+          st.power_seen ? "High PWM time left" : "Time to connect", (unsigned)st.remaining_high_s);
+        break;
       case PX4LITE_ESC_CAL_LOW:
         (void)UiFormat(s_row_text[2], UI_ROW_TEXT_LEN, "%s", st.power_seen ?
           "Confirm ESC response, disconnect motor battery, then Finish." : "Keep low. Waiting for a valid powered reading."); break;
@@ -3369,22 +3397,24 @@ static void Display_LvglUpdateEscCalibration(void)
 static void Display_LvglLayoutEscCalibration(void)
 {
   unsigned i;
-  UiPanel(0U, 8, 62, 784, 272);
+  UiPanel(0U, 8, 62, 784, UI_OPERATION_PANEL_HEIGHT);
   s_page_info = UiLabel("", 24, 75, 748, &lv_font_montserrat_16, UI_COLOR_ACCENT);
   for (i = 0U; i < 4U; i++) {
-    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(111 + i*32), 750, &lv_font_montserrat_16, UI_COLOR_TEXT);
+    s_row_labels[i] = UiLabel("", 24, (lv_coord_t)(111 + i*35), 750, &lv_font_montserrat_16, UI_COLOR_TEXT);
   }
-  s_esc_cal_preview_label = UiLabel("", 660, 111, 116, &lv_font_montserrat_16, UI_COLOR_TEXT);
+  s_esc_cal_preview_label = UiLabel("", 686, 247, 100, &lv_font_montserrat_16, UI_COLOR_TEXT);
   s_esc_cal_preview_pending = 1U;
-  s_esc_cal_preview_due_ms = s_last_tick_ms;
-  lv_obj_set_pos(s_esc_cal_track, 26, 237);
-  lv_obj_set_size(s_esc_cal_track, 746, 42);
+  s_esc_cal_draw_percent = s_esc_cal_percent;
+  s_esc_cal_frame_due_ms = s_last_tick_ms;
+  lv_obj_set_pos(s_esc_cal_track, UI_ESC_TRACK_X, UI_ESC_TRACK_Y);
+  lv_obj_set_size(s_esc_cal_track, UI_ESC_TRACK_WIDTH, UI_ESC_TRACK_HEIGHT);
+  LvPortDisp_SetEscTrackArea(UI_ESC_TRACK_X, UI_ESC_TRACK_Y, UI_ESC_TRACK_WIDTH, UI_ESC_TRACK_HEIGHT);
   lv_obj_clear_flag(s_esc_cal_track, LV_OBJ_FLAG_HIDDEN);
-  (void)UiButton("Send High", 24, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH, 0x214C36);
-  (void)UiButton("Set Low", 176, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW, 0x214C36);
-  (void)UiButton("Finish", 328, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_FINISH, 0x173749);
-  (void)UiButton("Cancel", 480, 289, 140, 36, UI_ACTION_ESC_CAL, PX4LITE_ESC_CANCEL, 0x173749);
-  (void)UiButton("E-Stop", 632, 289, 144, 36, UI_ACTION_ESTOP, 0, 0x782538);
+  (void)UiButton("Send High", 24, UI_OPERATION_ACTION_Y, 140, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH, 0x214C36);
+  (void)UiButton("Set Low", 176, UI_OPERATION_ACTION_Y, 140, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW, 0x214C36);
+  (void)UiButton("Finish", 328, UI_OPERATION_ACTION_Y, 140, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ESC_CAL, PX4LITE_ESC_FINISH, 0x173749);
+  (void)UiButton("Cancel", 480, UI_OPERATION_ACTION_Y, 140, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ESC_CAL, PX4LITE_ESC_CANCEL, 0x173749);
+  (void)UiButton("E-Stop", 632, UI_OPERATION_ACTION_Y, 144, UI_OPERATION_ACTION_HEIGHT, UI_ACTION_ESTOP, 0, 0x782538);
   Display_LvglUpdateEscCalibration();
 }
 
@@ -4026,24 +4056,21 @@ static void Display_LvglUpdateInspector(void)
 }
 
 #endif
-/** @brief 刷新活动告警摘要及分页视图；读失败不呈现无告警。 */
+/** @brief 刷新页头计数；告警列表只在自检页和告警页绘制。 */
 static void Display_LvglUpdateAlarms(void)
 {
-  uint8_t i, rows, offset, first_row = 0U;
+  uint8_t i, rows, offset;
   if (s_alarm_available) { (void)UiFormat(s_alarm_header_text, sizeof(s_alarm_header_text), "Alarms %u", (unsigned int)s_alarm_count); }
   else { (void)UiFormat(s_alarm_header_text, sizeof(s_alarm_header_text), "Alarms N/A"); }
   UiText(s_alarm_header, s_alarm_header_text);
   if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SELF_CHECK) { rows = 4U; }
   else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ALARM) { rows = 5U; }
-  else if (s_row_labels[UI_ALARM_SUMMARY_ROW]) {
-    first_row = UI_ALARM_SUMMARY_ROW;
-    rows = UI_ALARM_SUMMARY_COUNT;
-  } else { return; }
+  else { return; }
   if (s_alarm_offset >= s_alarm_count) { s_alarm_offset = 0U; }
   offset = (s_current_lvgl_page == DISPLAY_HMI_PAGE_ALARM) ? s_alarm_offset : 0U;
   for (i = 0U; i < rows; i++) {
     uint8_t index = (uint8_t)(offset + i);
-    uint8_t slot = (uint8_t)(first_row + i);
+    uint8_t slot = i;
     if (!s_alarm_available) { (void)UiFormat(s_row_text[slot], UI_ROW_TEXT_LEN, "%s", i ? "" : "N/A - unavailable"); }
     else if (index < s_alarm_count) {
       uint16_t source = (uint16_t)(s_alarm_packed[index] >> 16);
@@ -4467,13 +4494,6 @@ static void Display_LvglLayout(void)
   if (closed && s_page_info) { UiSetClosedPlaceholders(); }
     s_layout_stage = 4U; return;
   }
-  if (s_layout_stage == 4U) {
-  if ((!closed || s_page_info) && s_current_lvgl_page != DISPLAY_HMI_PAGE_SELF_CHECK &&
-      s_current_lvgl_page != DISPLAY_HMI_PAGE_ALARM && s_current_lvgl_page != DISPLAY_HMI_PAGE_DIAGNOSTICS) {
-    Display_LvglLayoutSummary();
-  }
-    s_layout_stage = 5U; return;
-  }
   Display_LvglUpdateAlarms();
   if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DIAGNOSTICS) { Display_LvglUpdateModules(); }
   if (!closed) {
@@ -4520,6 +4540,14 @@ uint8_t Display_LvglNeedsRefresh(void)
   return (uint8_t)(disp && disp->inv_p != 0U);
 }
 
+/** @brief 先呈现已有条带，周期读数最多多等一个常规刷新周期。 */
+static uint8_t UiPeriodicReadoutDue(uint32_t now_ms, uint32_t due_ms, uint8_t flush_pending)
+{
+  int32_t overdue_ms = (int32_t)(now_ms - due_ms);
+  return (uint8_t)(overdue_ms >= 0 &&
+                   (!flush_pending || (uint32_t)overdue_ms >= BUSINESS_DISPLAY_REFRESH_PERIOD_MS));
+}
+
 /** @brief 服务触摸及预算化视图；HUD准备不暴露条带，整帧集中提交计入真实耗时。 */
 Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
 {
@@ -4529,7 +4557,9 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
   uint32_t handler_us;
   App_RuntimeSnapshot_t runtime;
   App_ModuleExperimentDisplay_t experiment;
+  lv_disp_t *disp;
   uint8_t experiment_closed;
+  uint8_t flush_pending;
   if (!s_lvgl_display_ready) { return DISPLAY_NOT_READY; }
   LvPortDisp_BeginStep(started_us, budget_us);
   Display_Gt911_Service(now_ms);
@@ -4544,6 +4574,8 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
   }
   experiment_closed = UiExperimentPageClosed();
   if (s_layout_requested) { s_layout_requested = 0U; s_layout_stage = 1U; }
+  disp = lv_disp_get_default();
+  flush_pending = (uint8_t)(disp && disp->inv_p != 0U);
   if (App_RuntimeGetUs() - started_us < budget_us) {
     if (s_layout_stage) {
       /* 各阶段只执行一次。软预算耗尽时保留阶段号，下次从该阶段继续。 */
@@ -4551,20 +4583,36 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
         Display_LvglLayout();
       }
     }
-    else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_HIDDEN && (s_content_pending || (int32_t)(now_ms-s_next_comm_ms)>=0)) { Display_LvglUpdateComm(); }
+    else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_HIDDEN &&
+             (s_content_pending || UiPeriodicReadoutDue(now_ms, s_next_comm_ms, flush_pending))) {
+      Display_LvglUpdateComm();
+    }
     /* 圆圈在途时将右侧周期文字错峰至提交后，最多延后一个圆圈周期。
        触摸、换页、告警和冻结切换仍走原路径，长帧不会饿死文字刷新。 */
     else if (!experiment_closed && UiHasExperimentReadings() &&
-             (int32_t)(now_ms - s_next_module_page_ms) >= 0 &&
+             UiPeriodicReadoutDue(now_ms, s_next_module_page_ms,
+               (uint8_t)(s_current_lvgl_page != DISPLAY_HMI_PAGE_AIRCRAFT && flush_pending)) &&
              (s_current_lvgl_page != DISPLAY_HMI_PAGE_AIRCRAFT || !Display_HudPresent_IsBuilding() ||
               (uint32_t)(now_ms - s_next_module_page_ms) >= DISPLAY_LVGL_HUD_PERIOD_MS)) {
       Display_LvglUpdateExperimentModule(UiExperimentPageModule());
     }
 #if BUSINESS_ENABLE_LOCAL_OBSERVATION
-    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_OBSERVE && (s_content_pending || (int32_t)(now_ms-s_observe_due_ms)>=0)) { Display_LvglUpdateObservation();s_observe_due_ms=now_ms+200U; }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_OBSERVE &&
+             (s_content_pending || UiPeriodicReadoutDue(now_ms, s_observe_due_ms, flush_pending))) {
+      Display_LvglUpdateObservation();
+      s_observe_due_ms = now_ms + 200U;
+    }
 #endif
-    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_RECORD && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateRecording();s_secondary_due_ms=now_ms+200U; }
-    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateSerial();s_secondary_due_ms=now_ms+200U; }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_RECORD &&
+             (s_content_pending || UiPeriodicReadoutDue(now_ms, s_secondary_due_ms, flush_pending))) {
+      Display_LvglUpdateRecording();
+      s_secondary_due_ms = now_ms + 200U;
+    }
+    else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SERIAL &&
+             (s_content_pending || UiPeriodicReadoutDue(now_ms, s_secondary_due_ms, flush_pending))) {
+      Display_LvglUpdateSerial();
+      s_secondary_due_ms = now_ms + 200U;
+    }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL &&
              (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms)>=0)) { Display_LvglUpdateEscCalibration(); }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_ESC_CAL) { UiEscCalPreview(now_ms); }
@@ -4573,12 +4621,18 @@ Display_Result_t Display_LvglRefreshStep(uint32_t now_ms, uint32_t budget_us)
              (s_sim_rendered_status == APP_SIM_RUNNING && (int32_t)(now_ms-s_secondary_due_ms)>=0))) {
       Display_LvglUpdateAttitudeSim();
     }
-    else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS && (s_content_pending || (int32_t)(now_ms-s_details_due_ms) >= 0)) {
+    else if (!experiment_closed && s_current_lvgl_page == DISPLAY_HMI_PAGE_DETAILS &&
+             (s_content_pending || UiPeriodicReadoutDue(now_ms, s_details_due_ms, flush_pending))) {
       if (s_imu_view != UI_IMU_CLOSED) { UiImuRefresh(); s_details_due_ms = now_ms + 200U; }
       else { Display_LvglUpdateDetails(); s_details_due_ms = now_ms + BUSINESS_DISPLAY_REFRESH_PERIOD_MS; }
     }
 #if PX4LITE_ENABLE_LOCAL_CAPTURE
-    else if (!experiment_closed && (s_current_lvgl_page == DISPLAY_HMI_PAGE_INSPECTOR || s_current_lvgl_page == DISPLAY_HMI_PAGE_NMEA) && (s_content_pending || (int32_t)(now_ms-s_secondary_due_ms) >= 0)) { Display_LvglUpdateInspector(); s_secondary_due_ms=now_ms+(s_inspector_mode?200U:1000U); }
+    else if (!experiment_closed && (s_current_lvgl_page == DISPLAY_HMI_PAGE_INSPECTOR ||
+             s_current_lvgl_page == DISPLAY_HMI_PAGE_NMEA) &&
+             (s_content_pending || UiPeriodicReadoutDue(now_ms, s_secondary_due_ms, flush_pending))) {
+      Display_LvglUpdateInspector();
+      s_secondary_due_ms = now_ms + (s_inspector_mode ? 200U : 1000U);
+    }
 #endif
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_SELF_CHECK) { UiRefreshSelfCheck(now_ms); }
     else if (s_current_lvgl_page == DISPLAY_HMI_PAGE_DIAGNOSTICS && (int32_t)(now_ms - s_next_status_ms) >= 0) { Display_LvglUpdateModules(); s_next_status_ms = now_ms + UI_DIAGNOSTICS_PERIOD_MS; }
@@ -4770,17 +4824,19 @@ Display_Result_t Display_LvglSetPage(Display_HmiPage_t page)
   return DISPLAY_OK;
 }
 
-/** @brief 同一快照同时更新列表与详情；严重度和触发时刻变化也会刷新，不在 UI 重读告警。 */
+/** @brief 缓存所有告警；普通页只因告警数量或有效性变化重绘页头。 */
 void Display_LvglSetAlarmSnapshot(const App_AlarmSnapshot_t *alarm, const uint32_t *packed, uint16_t count)
 {
   uint16_t i;
   uint8_t changed;
   uint8_t available = (alarm != 0) ? 1U : 0U;
+  uint8_t list_page = (uint8_t)(s_current_lvgl_page == DISPLAY_HMI_PAGE_SELF_CHECK ||
+                                s_current_lvgl_page == DISPLAY_HMI_PAGE_ALARM);
   if (count > UI_ALARM_CAP) { count = UI_ALARM_CAP; }
   if (!packed || !available) { count = 0U; }
   changed = (uint8_t)((s_alarm_count != count) || (s_alarm_available != available));
   if (available) {
-    for (i = 0U; i < PX4LITE_MODULE_COUNT; ++i) {
+    for (i = 0U; list_page && i < PX4LITE_MODULE_COUNT; ++i) {
       const App_AlarmRecord_t *old_record = &s_alarm_details.records[i];
       const App_AlarmRecord_t *new_record = &alarm->records[i];
       if ((old_record->active != new_record->active) || (old_record->source_id != new_record->source_id) ||
@@ -4791,11 +4847,13 @@ void Display_LvglSetAlarmSnapshot(const App_AlarmSnapshot_t *alarm, const uint32
   }
   for (i = 0U; i < UI_ALARM_CAP; i++) {
     uint32_t value = (i < count) ? packed[i] : 0U;
-    if (s_alarm_packed[i] != value) { s_alarm_packed[i] = value; changed = 1U; }
+    if (list_page && s_alarm_packed[i] != value) { changed = 1U; }
+    s_alarm_packed[i] = value;
   }
   s_alarm_count = count;
   s_alarm_available = available;
-  if (changed && s_workspace_ready) { Display_LvglUpdateAlarms(); }
+  if (changed && s_workspace_ready && !s_layout_requested && !s_layout_stage &&
+      !s_page_change_requested) { Display_LvglUpdateAlarms(); }
 }
 
 /** @brief 冻结仅适用于观察数据；Display 门面保持控制/告警/时间实时。 */

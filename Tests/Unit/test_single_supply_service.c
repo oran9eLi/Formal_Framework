@@ -211,6 +211,7 @@ int main(void)
   assert(TestPowerStatus().state == PX4LITE_STATE_OFFLINE);
   if (PX4LITE_ENABLE_BATTERY2) {
     Px4Lite_DrivePowerSample_t drive;
+    uint32_t previous_ms;
     s_read_result[1] = PX4LITE_NOT_READY;
     TestSensorAt(s_now + PX4LITE_BATTERY_WORK_PERIOD_MS);
     Px4Lite_CopyDrivePowerSample(&drive);
@@ -220,10 +221,22 @@ int main(void)
     Px4Lite_CopyDrivePowerSample(&drive);
     assert(drive.state == PX4LITE_DRIVE_POWER_OFF && drive.measured_ms == s_now);
     assert(s_publishes[1] == target_publishes);
+    previous_ms = drive.measured_ms;
+    s_read_result[1] = PX4LITE_BUSY;
+    TestSensorAt(s_now + PX4LITE_BATTERY_WORK_PERIOD_MS);
+    Px4Lite_CopyDrivePowerSample(&drive);
+    assert(drive.state == PX4LITE_DRIVE_POWER_OFF && drive.pending && drive.measured_ms == previous_ms);
+    TestSensorAt(s_now + 100U);
+    Px4Lite_CopyDrivePowerSample(&drive);
+    assert(drive.state == PX4LITE_DRIVE_POWER_OFF && drive.pending && drive.measured_ms == previous_ms);
+    s_read_result[1] = PX4LITE_NOT_READY;
+    TestSensorAt(s_now + 20U);
+    Px4Lite_CopyDrivePowerSample(&drive);
+    assert(drive.state == PX4LITE_DRIVE_POWER_OFF && !drive.pending && drive.measured_ms == s_now);
     s_read_result[1] = PX4LITE_OVERFLOW;
     TestSensorAt(s_now + PX4LITE_BATTERY_WORK_PERIOD_MS);
     Px4Lite_CopyDrivePowerSample(&drive);
-    assert(drive.state == PX4LITE_DRIVE_POWER_FAULT);
+    assert(drive.state == PX4LITE_DRIVE_POWER_FAULT && !drive.pending);
   }
   printf("single supply service: enable1=%u enable2=%u passed\n",
          (unsigned)PX4LITE_ENABLE_BATTERY1, (unsigned)PX4LITE_ENABLE_BATTERY2);

@@ -26,12 +26,13 @@ typedef enum {
 /** @brief 校准终止原因，与正常油门控制状态独立。 */
 typedef enum {
   PX4LITE_ESC_CAL_OK, PX4LITE_ESC_CAL_POWER_ON, PX4LITE_ESC_CAL_POWER_UNKNOWN,
-  PX4LITE_ESC_CAL_POWER_FAULT, PX4LITE_ESC_CAL_TIMEOUT, PX4LITE_ESC_CAL_STOP, PX4LITE_ESC_CAL_PWM_ERROR
+  PX4LITE_ESC_CAL_POWER_FAULT, PX4LITE_ESC_CAL_TIMEOUT, PX4LITE_ESC_CAL_STOP, PX4LITE_ESC_CAL_PWM_ERROR,
+  PX4LITE_ESC_CAL_CONNECT_TIMEOUT
 } Px4Lite_EscCalReason_t;
 
 /** @brief 供显示读取的本机手动校准状态。 */
 typedef struct {
-  uint32_t elapsed_ms;            /**< 当前阶段已经历的毫秒数。 */
+  uint32_t elapsed_ms;            /**< 当前阶段或高端计时窗口已经历的毫秒数。 */
   Px4Lite_EscCalPhase_t phase;    /**< 校准进度。 */
   Px4Lite_EscCalReason_t reason;  /**< 中止时的原因。 */
   uint16_t min_us;                /**< 控制器低端脉宽，单位 µs。 */
@@ -40,6 +41,8 @@ typedef struct {
   uint8_t power_seen;             /**< 本轮曾收到有效动力电压。 */
   uint8_t power_off;              /**< 最近动力输入测量明确为未接入。 */
   uint8_t signal_stopped;         /**< 四路 PWM 已撤掉，等动力断电后恢复常规停机脉宽。 */
+  uint8_t power_pending;          /**< 正在进行下一次检测，尚无新结果。 */
+  uint8_t remaining_high_s;       /**< 高端当前等待窗口的剩余整秒，向上取整。 */
 } Px4Lite_EscCalStatus_t;
 
 /** @brief 本机人工提交一次校准动作，保持原电机人工锁。 */

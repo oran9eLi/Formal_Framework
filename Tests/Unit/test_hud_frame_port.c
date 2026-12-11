@@ -148,6 +148,42 @@ static void TestHudOnlyBufferCapacity(void)
   LvPortDisp_SelectRows(&s_test_driver);assert(s_test_driver.refr_max_rows==16U);
   LvPortDisp_AbortHudFrame();
 }
+
+/** @brief 滑条可完成一组小脏区，非滑条区域继续服从软预算。 */
+static void TestEscSliderFrame(void)
+{
+  Reset();
+  LvPortDisp_SetEscTrackArea(26U, 237U, 650U, 42U);
+  s_test_disp.inv_p=4U;
+  s_test_disp.inv_areas[0]=(lv_area_t){33,241,49,266};
+  s_test_disp.inv_areas[1]=(lv_area_t){650,241,666,266};
+  s_test_disp.inv_areas[2]=(lv_area_t){41,270,658,274};
+  s_test_disp.inv_areas[3]=(lv_area_t){686,247,785,263};
+  assert(LvPortDisp_EscTrackPending());
+  LvPortDisp_BeginStep(0U, 0U);
+  assert(!LvPortDisp_Continue(&s_test_driver));
+  LvPortDisp_BeginStep(s_clock_us, 25U);
+  assert(LvPortDisp_Continue(&s_test_driver));
+  assert(s_test_driver.refr_max_rows >= 26U);
+  s_test_disp.inv_area_joined[0] = 1U;
+  assert(LvPortDisp_Continue(&s_test_driver));
+  s_test_disp.inv_area_joined[1] = 1U;
+  assert(LvPortDisp_Continue(&s_test_driver));
+  s_test_disp.inv_area_joined[2] = 1U;
+  assert(!LvPortDisp_Continue(&s_test_driver));
+  assert(s_test_driver.refr_max_rows == 16U);
+  assert(!LvPortDisp_EscTrackPending());
+
+  /* 布局时的满轨道失效不得用滑条优先规则超出预算。 */
+  s_test_disp.inv_p=1U;
+  s_test_disp.inv_area_joined[0] = 0U;
+  s_test_disp.inv_areas[0]=(lv_area_t){26,237,675,278};
+  LvPortDisp_BeginStep(s_clock_us, 25U);
+  assert(LvPortDisp_Continue(&s_test_driver) && s_test_driver.refr_max_rows == 16U);
+  s_test_disp.inv_areas[0].y1 += 16;
+  assert(!LvPortDisp_Continue(&s_test_driver));
+  LvPortDisp_SetEscTrackArea(0U, 0U, 0U, 0U);
+}
 /** @brief 验证呈现边界和其他区域生产路径，不将主机零写入当成物理TE同步。 */
 int main(void)
 {
@@ -155,6 +191,7 @@ int main(void)
   assert(s_registrations == 1U && s_refresh_timer.period == 5U);
   TestCompleteAndOtherRegion();TestMixedAreaAndMissingRows();TestFailedBatchSuppression();TestAbortAndOrdinaryPath();
   TestHudOnlyBufferCapacity();
+  TestEscSliderFrame();
   puts("HUD frame port: precommit GRAM unchanged / queue fence / other areas / full pixels / abort / overflow PASS");
   return 0;
 }

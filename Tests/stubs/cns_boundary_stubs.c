@@ -17,6 +17,15 @@
 #include "px4lite_bmi088_uplink.h"
 #include "px4lite_lora_lab.h"
 
+/** @brief 未合编显示端口的测试对滑条矩形设置无硬件副作用。 */
+#if defined(HOST_CNS_STUB_LvPortDisp_SetEscTrackArea)
+__attribute__((externally_visible)) void LvPortDisp_SetEscTrackArea(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
+{ (void)x; (void)y; (void)width; (void)height; }
+#endif
+#if defined(HOST_CNS_STUB_LvPortDisp_EscTrackPending)
+__attribute__((externally_visible)) uint8_t LvPortDisp_EscTrackPending(void) { return 0U; }
+#endif
+
 /** @brief 未合编动力检测与校准控制的测试只提供未知/不可用状态。 */
 #if defined(HOST_CNS_STUB_Px4Lite_CopyDrivePowerSample)
 __attribute__((externally_visible)) void Px4Lite_CopyDrivePowerSample(Px4Lite_DrivePowerSample_t *out)

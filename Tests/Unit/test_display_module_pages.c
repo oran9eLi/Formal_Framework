@@ -26,8 +26,10 @@ static Px4Lite_SensorImu_t s_framework_imu;
 static Px4Lite_MotorOutputs_t s_framework_motor;
 static Px4Lite_EscCalStatus_t s_esc_mock;
 static unsigned s_esc_calls;
-static lv_area_t s_esc_dirty;
+static lv_area_t s_esc_dirty[24];
 static unsigned s_esc_dirty_count;
+static uint16_t s_esc_redraw_height;
+static uint8_t s_esc_frame_pending;
 
 /** @brief UI 专项模拟 Control 已确认的校准阶段与脉宽。 */
 Px4Lite_Result_t Px4Lite_ControlEscCalibrate(Px4Lite_EscCalAction_t action)
@@ -135,6 +137,12 @@ uint8_t Px4Lite_IdentityGetNodeId(void) { return 1U; }
 void Px4Lite_IdentityFormatVendorProductId(char *out, uint8_t capacity)
 { (void)snprintf(out, capacity, "DCDW-001"); }
 void LvPortDisp_AbortHudFrame(void) {}
+void LvPortDisp_SetEscTrackArea(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
+{
+  (void)x; (void)y; (void)width;
+  s_esc_redraw_height = height;
+}
+uint8_t LvPortDisp_EscTrackPending(void) { return s_esc_frame_pending; }
 uint8_t LvPortIndev_IsRegistered(void) { return 0U; }
 void Display_Gt911_GetStatus(Display_Gt911Status_t *out) { memset(out, 0, sizeof(*out)); }
 Display_Result_t Display_SetHmiPage(Display_HmiPage_t page)
@@ -152,8 +160,8 @@ void lv_obj_invalidate_area(const lv_obj_t *obj, const lv_area_t *area)
   assert(obj == s_esc_cal_track);
   assert(area->x1 >= obj->coords.x1 && area->x2 <= obj->coords.x2);
   assert(area->y1 >= obj->coords.y1 && area->y2 <= obj->coords.y2);
-  s_esc_dirty = *area;
-  s_esc_dirty_count++;
+  assert(s_esc_dirty_count < sizeof(s_esc_dirty)/sizeof(s_esc_dirty[0]));
+  s_esc_dirty[s_esc_dirty_count++] = *area;
 }
 void lv_obj_set_height(lv_obj_t *obj, lv_coord_t h) { (void)obj; (void)h; }
 void lv_label_set_long_mode(lv_obj_t *obj, lv_label_long_mode_t mode) { (void)obj; (void)mode; }
@@ -197,7 +205,7 @@ static void BindPool(void)
     s_buttons[i].label = &s_objects[UI_LABEL_COUNT + i * 2U + 1U];
   }
   for (i = 0U; i < UI_STATUS_COUNT; i++) { s_dots[i] = &s_objects[UI_LABEL_COUNT + UI_BUTTON_COUNT * 2U + i]; }
-  for (i = 0U; i < 3U; i++) { s_panels[i] = &s_objects[TEST_OBJECTS - 8U + i]; }
+  for (i = 0U; i < sizeof(s_panels) / sizeof(s_panels[0]); i++) { s_panels[i] = &s_objects[TEST_OBJECTS - 8U + i]; }
   for (i = 0U; i < 4U; i++) { s_motor_pwm_bars[i] = &s_objects[TEST_OBJECTS - 5U + i]; }
   s_attitude_obj = &s_objects[TEST_OBJECTS - 1U];
   s_esc_cal_track = &s_objects[TEST_OBJECTS - 9U];
@@ -356,7 +364,7 @@ static void TestClosedPrimaryPages(void)
     assert(strcmp(lv_label_get_text(live_label), "N/A") == 0);
     assert(!HasVisibleLabel(previous));
     assert(!(s_panels[0]->flags & LV_OBJ_FLAG_HIDDEN));
-    assert(s_row_labels[UI_ALARM_SUMMARY_ROW] != NULL);
+    assert(!HasVisibleLabel("Active Alarms") && s_alarm_header != NULL);
     assert(s_value_slots[DISPLAY_HMI_VAR_VIEW_NODE_ID].label != NULL);
     assert(s_value_slots[DISPLAY_HMI_VAR_FLIGHT_TIME_S].label != NULL);
     AssertLabelContains(s_page_info, "\xE5\xB7\xB2\xE5\x85\xB3\xE9\x97\xAD");
@@ -666,7 +674,7 @@ static UiButton_t *RadioButton(UiAction_t action, uint16_t argument)
   return NULL;
 }
 
-/** @brief 运行真实布局阶段，验证复用池、告警行及按钮几何，不把主导航当成专项控件。 */
+/** @brief 运行真实布局阶段，验证复用池、页头和按钮几何，不把主导航当成专项控件。 */
 static void RadioLayout(void)
 {
   unsigned i, j;
@@ -675,7 +683,7 @@ static void RadioLayout(void)
   assert(s_button_used == UI_NAV_COUNT + 2U + !!PX4LITE_ENABLE_LOCAL_CAPTURE + 7U -
                           (LORA_RADIO_T12S && s_radio_view == UI_RADIO_SETUP));
   assert(s_button_used <= UI_BUTTON_COUNT && s_label_used <= UI_LABEL_COUNT);
-  assert(s_row_labels[UI_ALARM_SUMMARY_ROW] && s_row_labels[UI_ALARM_SUMMARY_ROW + 1U]);
+  assert(!HasVisibleLabel("Active Alarms") && s_alarm_header != NULL);
   for (i = UI_NAV_COUNT; i < s_button_used; i++) {
     const lv_area_t *r = &s_buttons[i].obj->coords;
     if (r->y1 < 62) { continue; }
@@ -848,21 +856,45 @@ static void TestRadioExperiment(void)
   memset(&s_framework_lab, 0, sizeof(s_framework_lab));
 }
 
-/** @brief 底栏跟踪活动告警快照的出现、解除和不可用三种状态。 */
-static void TestCurrentAlarmSummary(void)
+/** @brief 普通页只显示告警计数，自检和告警页仍展示最新详情。 */
+static void TestAlarmsWithoutSummary(void)
 {
   App_AlarmSnapshot_t alarms = {0};
   const uint32_t fault = ((uint32_t)PX4LITE_MODULE_SYSTEM << 16) | PX4LITE_FAULT_SYSTEM_TASK_LOST;
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_AIRCRAFT) == DISPLAY_OK);
-  BindPool();
-  Display_LvglLayoutSummary();
-  s_workspace_ready = 1U;
+  CompleteLayout();
+  assert(!HasVisibleLabel("Active Alarms"));
+  assert(RadioButton(UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ALARM) != NULL);
   Display_LvglSetAlarmSnapshot(&alarms, &fault, 1U);
-  assert(strstr(lv_label_get_text(s_row_labels[UI_ALARM_SUMMARY_ROW]), "TASK LOST") != NULL);
+  AssertLabelContains(s_alarm_header, "Alarms 1");
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_SELF_CHECK) == DISPLAY_OK);
+  CompleteLayout();
+  assert(HasVisibleLabel("Active Alarms"));
+  AssertLabelContains(s_row_labels[0], "TASK LOST");
+  assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_ALARM) == DISPLAY_OK);
+  CompleteLayout();
+  assert(HasVisibleLabel("Active Alarms"));
+  AssertLabelContains(s_row_labels[0], "TASK LOST");
   Display_LvglSetAlarmSnapshot(&alarms, NULL, 0U);
-  assert(strcmp(lv_label_get_text(s_row_labels[UI_ALARM_SUMMARY_ROW]), "No active alarms") == 0);
+  AssertLabelContains(s_alarm_header, "Alarms 0");
+  AssertLabelContains(s_row_labels[0], "No active alarms");
   Display_LvglSetAlarmSnapshot(NULL, NULL, 0U);
-  assert(strcmp(lv_label_get_text(s_row_labels[UI_ALARM_SUMMARY_ROW]), "N/A - unavailable") == 0);
+  AssertLabelContains(s_alarm_header, "Alarms N/A");
+  AssertLabelContains(s_row_labels[0], "N/A - unavailable");
+}
+
+/** @brief 周期读数先让未完成的刷新条带呈现，最多合并一个常规周期。 */
+static void TestPeriodicReadoutCoalescing(void)
+{
+  const uint32_t due = 1000U;
+  const uint32_t bound = BUSINESS_DISPLAY_REFRESH_PERIOD_MS;
+  assert(!UiPeriodicReadoutDue(due - 1U, due, 0U));
+  assert(UiPeriodicReadoutDue(due, due, 0U));
+  assert(!UiPeriodicReadoutDue(due, due, 1U));
+  assert(!UiPeriodicReadoutDue(due + bound - 1U, due, 1U));
+  assert(UiPeriodicReadoutDue(due + bound, due, 1U));
+  assert(UiPeriodicReadoutDue(due + 1U, due, 0U));
+  assert(UiPeriodicReadoutDue(10U, UINT32_MAX - bound, 1U));
 }
 
 /** @brief 详情切换后按当前数据归属关闭，电机详情的控件继续可用。 */
@@ -1048,10 +1080,10 @@ static void ImuClick(UiAction_t action, uint16_t argument)
   assert(s_button_used == UI_NAV_COUNT + 3U + (s_imu_view == UI_IMU_CONFIRM ? 2U :
          (s_imu_view == UI_IMU_REVIEW || s_imu_view == UI_IMU_REVIEW_ANGLES) ? 4U : 7U));
   assert(s_button_used <= UI_BUTTON_COUNT && s_label_used <= UI_LABEL_COUNT);
-  assert(s_row_labels[UI_ALARM_SUMMARY_ROW] && s_row_labels[UI_ALARM_SUMMARY_ROW+1U]);
+  assert(!HasVisibleLabel("Active Alarms") && s_alarm_header != NULL);
   for (i = UI_NAV_COUNT + 3U; i < s_button_used; ++i) {
     const lv_area_t *r = &s_buttons[i].obj->coords;
-    assert(r->x1 >= 8 && r->x2 < 792 && r->y1 >= 62 && r->y2 < 334 && r->y2-r->y1 >= 39);
+    assert(r->x1 >= 8 && r->x2 < 792 && r->y1 >= 62 && r->y2 < 424 && r->y2-r->y1 >= 39);
     for (j = UI_NAV_COUNT; j < i; ++j) {
       const lv_area_t *p = &s_buttons[j].obj->coords;
       assert(r->x1 > p->x2 || r->x2 < p->x1 || r->y1 > p->y2 || r->y2 < p->y1);
@@ -1440,10 +1472,33 @@ static void TestMotorAttitudeTools(void)
   AssertLabelContains(s_row_labels[0], "Choose settings");
 }
 
+/** @brief 校准轨道局部更新只提交两个滑块和一条进度变化带。 */
+static unsigned EscDamagePixels(unsigned first)
+{
+  unsigned i, pixels = 0U, thumbs = 0U, tracks = 0U;
+  assert(s_esc_dirty_count == first + 3U);
+  for (i = first; i < s_esc_dirty_count; i++) {
+    const lv_area_t *a = &s_esc_dirty[i];
+    unsigned height = (unsigned)(a->y2 - a->y1 + 1);
+    unsigned width = (unsigned)(a->x2 - a->x1 + 1);
+    if (height == 26U) {
+      assert(a->y1 == s_esc_cal_track->coords.y1 + 4 && width <= 17U);
+      thumbs++;
+    } else {
+      assert(height == 5U && a->y1 == s_esc_cal_track->coords.y1 + 33);
+      tracks++;
+    }
+    pixels += width * height;
+  }
+  assert(thumbs == 2U && tracks == 1U);
+  return pixels;
+}
+
 /** @brief 验证电机入口、断电时的校准控件与离页取消，不调用真实 PWM。 */
 static void TestEscCalibrationPage(void)
 {
   UiButton_t *high;
+  unsigned first;
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_MOTOR) == DISPLAY_OK);
   CompleteLayout();
   AssertLabelContains(RadioButton(UI_ACTION_PAGE, DISPLAY_HMI_PAGE_ESC_CAL)->label, "ESC Cal >");
@@ -1452,27 +1507,34 @@ static void TestEscCalibrationPage(void)
   s_esc_mock.power_off = 1U;
   assert(Display_LvglSetPage(DISPLAY_HMI_PAGE_ESC_CAL) == DISPLAY_OK);
   CompleteLayout();
-  assert(HasVisibleLabel("ESC Cal W2"));
+  assert(HasVisibleLabel("ESC Cal"));
   AssertLabelContains(s_page_info, "Off confirmed");
+  s_esc_mock.power_pending = 1U;
+  Display_LvglUpdateEscCalibration();
+  AssertLabelContains(s_page_info, "Off confirmed");
+  s_esc_mock.power_pending = 0U;
   high = RadioButton(UI_ACTION_ESC_CAL, PX4LITE_ESC_HIGH);
   assert(high->obj->state & LV_STATE_DISABLED);
   assert(!(s_esc_cal_track->state & LV_STATE_DISABLED));
   assert(s_motor_pwm_bars[0]->flags & LV_OBJ_FLAG_HIDDEN);
-  assert(s_esc_cal_track->coords.x2-s_esc_cal_track->coords.x1+1 == 746);
-  assert(s_esc_cal_preview_label->coords.y2 < s_esc_cal_track->coords.y1);
+  assert(s_esc_cal_track->coords.x2-s_esc_cal_track->coords.x1+1 == 650);
+  assert(s_esc_cal_preview_label->coords.x1 > s_esc_cal_track->coords.x2);
+  assert(s_esc_cal_preview_label->coords.y1 >= s_esc_cal_track->coords.y1 &&
+         s_esc_cal_preview_label->coords.y2 <= s_esc_cal_track->coords.y2);
   UiEscCalAction(PX4LITE_ESC_HIGH);
   assert(!s_esc_calls);
   s_content_pending = 0U;
   UiEscCalTouch(LV_EVENT_PRESSED, 18U);
   UiEscCalTouch(LV_EVENT_PRESSING, 100U);
-  assert(s_esc_dirty_count == 2U);
-  assert(s_esc_dirty.y2-s_esc_dirty.y1+1 == 15);
-  assert(s_esc_dirty.x2 == s_esc_cal_track->coords.x2);
-  assert(s_esc_dirty.x1 > s_esc_cal_track->coords.x1);
+  assert(!s_esc_dirty_count && s_esc_redraw_height == 42U);
+  s_esc_frame_pending = 1U;
+  UiEscCalPreview(s_esc_cal_frame_due_ms);
+  assert(!s_esc_dirty_count && s_esc_cal_draw_percent == 0U);
+  s_esc_frame_pending = 0U;
+  UiEscCalPreview(s_esc_cal_frame_due_ms);
+  assert(EscDamagePixels(0U) <= 4300U);
   UiEscCalAction(PX4LITE_ESC_HIGH);
   assert(!s_esc_calls && !s_content_pending && s_esc_cal_percent == 100U);
-  assert(s_esc_cal_preview_pending);
-  UiEscCalPreview(s_esc_cal_preview_due_ms);
   AssertLabelContains(s_esc_cal_preview_label, "Select 100%");
   UiEscCalTouch(LV_EVENT_RELEASED, 100U);
   assert(s_content_pending && !s_esc_calls);
@@ -1483,13 +1545,27 @@ static void TestEscCalibrationPage(void)
   AssertLabelContains(s_page_info, "Checking battery off");
   s_esc_mock.phase = PX4LITE_ESC_CAL_HIGH;
   s_esc_mock.output_us = 2000U;
+  s_esc_mock.remaining_high_s = 30U;
   Display_LvglUpdateEscCalibration();
   AssertLabelContains(s_row_labels[1], "2000 us");
+  AssertLabelContains(s_row_labels[3], "Time to connect: 30 s");
+  s_esc_mock.power_seen = 1U;
+  s_esc_mock.power_off = 0U;
+  s_esc_mock.remaining_high_s = 10U;
+  Display_LvglUpdateEscCalibration();
+  AssertLabelContains(s_row_labels[3], "High PWM time left: 10 s");
   assert(!(RadioButton(UI_ACTION_ESC_CAL, PX4LITE_ESC_LOW)->obj->state & LV_STATE_DISABLED));
   UiEscCalTouch(LV_EVENT_PRESSED, 100U);
+  first = s_esc_dirty_count;
+  UiEscCalTouch(LV_EVENT_PRESSING, 99U);
+  UiEscCalPreview(s_esc_cal_frame_due_ms);
+  assert(EscDamagePixels(first) < 1000U && s_esc_calls == 1U);
+  UiEscCalTouch(LV_EVENT_PRESSING, 100U);
+  UiEscCalPreview(s_esc_cal_frame_due_ms);
+  first = s_esc_dirty_count;
   UiEscCalTouch(LV_EVENT_PRESSING, 0U);
-  assert(s_esc_dirty.x1 == s_esc_cal_track->coords.x1 && s_esc_dirty.x2 == s_esc_cal_track->coords.x2);
-  assert(s_esc_dirty.y2-s_esc_dirty.y1+1 == 15);
+  UiEscCalPreview(s_esc_cal_frame_due_ms);
+  assert(EscDamagePixels(first) <= 4300U);
   assert(s_esc_calls == 1U);
   UiEscCalTouch(LV_EVENT_PRESS_LOST, 0U);
   assert(s_esc_calls == 1U && s_esc_cal_percent == 100U);
@@ -1512,7 +1588,8 @@ int main(void)
   TestLoraPowerWarning();
   TestLoraConfigReadback();
   TestRadioExperiment();
-  TestCurrentAlarmSummary();
+  TestAlarmsWithoutSummary();
+  TestPeriodicReadoutCoalescing();
   TestDetailsModule();
   TestClosedModuleShortcuts();
   TestBaroAndRemoteIdReadings();

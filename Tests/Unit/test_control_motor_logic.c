@@ -938,7 +938,7 @@ static int TestPowerGateStartupAndLimits(void)
 static void TickEscPower(Px4Lite_DrivePowerState_t state, uint32_t mv)
 {
   g_now_ms += PX4LITE_CONTROL_PERIOD_MS;
-  g_drive_power = (Px4Lite_DrivePowerSample_t){g_now_ms, mv, state};
+  g_drive_power = (Px4Lite_DrivePowerSample_t){g_now_ms, mv, state, 0U};
   g_battery_live = (uint8_t)(state == PX4LITE_DRIVE_POWER_ON);
   g_battery_ready = g_battery_live;
   if (g_battery_live) { g_battery_mv = mv; }
@@ -952,6 +952,7 @@ static int TestManualEscCalibration(void)
   Px4Lite_EscCalStatus_t status;
   unsigned i;
   uint8_t locked;
+  uint32_t powered_ms;
 
   ResetHarness();
   (void)Px4Lite_ControlModuleInit();
@@ -990,9 +991,63 @@ static int TestManualEscCalibration(void)
     TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
   }
   (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC still waiting after ten seconds", status.phase, PX4LITE_ESC_CAL_HIGH);
+  failures += ExpectU32("ESC wait countdown", status.remaining_high_s, 20U);
+  g_drive_power.pending = 1U;
+  g_now_ms += PX4LITE_CONTROL_PERIOD_MS;
+  Px4Lite_ControlRun(g_now_ms);
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC off confirmation stays during polling", status.power_off, 1U);
+  failures += ExpectU32("ESC pending is separate from confirmed off", status.power_pending, 1U);
+
+  TickEscPower(PX4LITE_DRIVE_POWER_ON, 12000U);
+  powered_ms = g_now_ms;
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC new powered window", status.remaining_high_s, 10U);
+  g_drive_power.pending = 1U;
+  g_now_ms += PX4LITE_CONTROL_PERIOD_MS;
+  Px4Lite_ControlRun(g_now_ms);
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC powered pending keeps high", status.phase, PX4LITE_ESC_CAL_HIGH);
+  failures += ExpectU32("ESC powered pending keeps the waveform", g_pulse_us[0], PX4LITE_CONTROL_ESC_MAX_PULSE_US);
+  while (g_now_ms - powered_ms < PX4LITE_ESC_CAL_HIGH_MAX_MS) {
+    TickEscPower(PX4LITE_DRIVE_POWER_ON, 12000U);
+  }
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
   failures += ExpectU32("ESC high timeout", status.reason, PX4LITE_ESC_CAL_TIMEOUT);
   failures += ExpectU32("ESC timeout cuts waveform", g_pulse_us[0], 0U);
   failures += ExpectU32("ESC timeout cannot send high again", Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH), PX4LITE_NOT_READY);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+
+  (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  for (i = 0U; i < PX4LITE_ESC_CAL_CONNECT_MAX_MS/PX4LITE_CONTROL_PERIOD_MS; i++) {
+    TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  }
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC connect timeout distinct from powered timeout", status.reason, PX4LITE_ESC_CAL_CONNECT_TIMEOUT);
+  failures += ExpectU32("ESC connect timeout cuts waveform", g_pulse_us[0], 0U);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+
+  (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  TickEscPower(PX4LITE_DRIVE_POWER_ON, 12000U);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC actual power drop still aborts", status.reason, PX4LITE_ESC_CAL_POWER_FAULT);
+  failures += ExpectU32("ESC actual power drop cuts waveform", g_pulse_us[0], 0U);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+
+  (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);
+  TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
+  g_drive_power.pending = 1U;
+  for (i = 0U; i <= PX4LITE_BATTERY_MAX_AGE_MS/PX4LITE_CONTROL_PERIOD_MS; i++) {
+    g_now_ms += PX4LITE_CONTROL_PERIOD_MS;
+    Px4Lite_ControlRun(g_now_ms);
+  }
+  (void)Px4Lite_ControlCopyEscCalibration(&status);
+  failures += ExpectU32("ESC stale pending input still aborts", status.reason, PX4LITE_ESC_CAL_POWER_FAULT);
+  failures += ExpectU32("ESC stale pending result clears confirmation", status.power_off, 0U);
   TickEscPower(PX4LITE_DRIVE_POWER_OFF, 0U);
 
   (void)Px4Lite_ControlEscCalibrate(PX4LITE_ESC_HIGH);

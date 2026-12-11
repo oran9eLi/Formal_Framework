@@ -781,9 +781,7 @@ static void Px4Lite_PowerWorkRun(uint32_t now_ms)
     result = (index == 0U) ? Px4Lite_BatteryRead(&sample) : Px4Lite_Battery2Read(&sample);
     if ((index == 1U) && (result == PX4LITE_BUSY)) {
       taskENTER_CRITICAL();
-      s_drive_power_sample.state = PX4LITE_DRIVE_POWER_PENDING;
-      s_drive_power_sample.measured_ms = now_ms;
-      s_drive_power_sample.voltage_mv = 0U;
+      s_drive_power_sample.pending = 1U;
       taskEXIT_CRITICAL();
       fact->retry_pending = 1U;
       continue;
@@ -831,15 +829,18 @@ static void Px4Lite_PowerWorkRun(uint32_t now_ms)
       fact->io_failed = 1U;
       Px4Lite_RecordSensorIoError(PX4LITE_MODULE_BATTERY, now_ms);
     }
-    if (index == 1U && result != PX4LITE_IDLE) {
+    if (index == 1U) {
       /* 先发布原 Battery2 输出门禁事实，再让校准看到同轮动力状态。 */
       Px4Lite_DrivePowerState_t state = PX4LITE_DRIVE_POWER_FAULT;
       if (result == PX4LITE_OK) { state = PX4LITE_DRIVE_POWER_ON; }
       else if (result == PX4LITE_NOT_READY) { state = PX4LITE_DRIVE_POWER_OFF; }
       taskENTER_CRITICAL();
-      s_drive_power_sample.state = state;
-      s_drive_power_sample.measured_ms = (state == PX4LITE_DRIVE_POWER_ON) ? sample.header.sample_time_ms : now_ms;
-      s_drive_power_sample.voltage_mv = sample.voltage_mv;
+      s_drive_power_sample.pending = 0U;
+      if (result != PX4LITE_IDLE) {
+        s_drive_power_sample.state = state;
+        s_drive_power_sample.measured_ms = (result == PX4LITE_OK) ? sample.header.sample_time_ms : now_ms;
+        s_drive_power_sample.voltage_mv = sample.voltage_mv;
+      }
       taskEXIT_CRITICAL();
     }
   }
